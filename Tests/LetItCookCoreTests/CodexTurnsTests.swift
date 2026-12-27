@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import LetItCookCore
 
-@Suite struct CodexTurnsTests {
+@Suite(.serialized) struct CodexTurnsTests {
     @Test func onlyDatedRolloutPaths() {
         let home = "/Volumes/Custom Home/sessions/"
         #expect(CodexTurns.isRolloutPath(home + "2026/12/31/rollout-sample.jsonl"))
@@ -21,7 +21,7 @@ import Testing
         return Data((json + "\n").utf8)
     }
 
-    @Test(arguments: ["task_complete", "turn_aborted", "turn_failed"])
+    @Test(arguments: ["task_complete", "turn_completed", "turn_aborted", "turn_failed"])
     func terminalEventsStopEvenWhenToolsArriveLate(terminal: String) {
         var turn = CodexTurns.Turn()
         turn.consume(event("task_started"))
@@ -39,12 +39,56 @@ import Testing
         var turn = CodexTurns.Turn()
         turn.consume(event("token_count"))
         turn.consume(event("item_completed", extra: #","item":{"type":"CommandExecution"}"#))
-        turn.consume(event("item_completed", extra: #","item":{"type":"AgentMessage","phase":"final_answer"}"#))
         turn.consume(event("function_call_output", kind: "response_item", extra: #","output":{"type":"task_started"}"#))
         turn.consume(Data("not JSON".utf8))
         #expect(turn.lastActivity == nil)
         turn.consume(event("item_completed", extra: #","item":{"type":"Reasoning"}"#))
         #expect(turn.lastActivity != nil)
+    }
+
+    @Test func delayedEventsCannotCancelANewerTurn() {
+        var turn = CodexTurns.Turn()
+        turn.consume(event("task_started", extra: #","turn_id":"first""#))
+        turn.consume(event("task_started", extra: #","turn_id":"next""#))
+        turn.consume(event("turn_aborted", extra: #","turn_id":"first""#))
+        turn.consume(event("exec_approval_request", extra: #","turn_id":"first""#))
+        #expect(turn.lastActivity != nil)
+        turn.consume(event("task_complete", extra: #","turn_id":"next""#))
+        #expect(turn.lastActivity == nil)
+    }
+
+    @Test func finalAnswerEndsWorkEvenIfCompletionNeverArrives() {
+        for final in [
+            event("item_completed", extra: #","item":{"type":"AgentMessage","phase":"final_answer"}"#),
+            event("message", kind: "response_item", extra: #","role":"assistant","phase":"final_answer""#)
+        ] {
+            var turn = CodexTurns.Turn()
+            turn.consume(event("task_started"))
+            turn.consume(event("message", kind: "response_item", extra: #","role":"user","phase":"final_answer""#))
+            #expect(turn.lastActivity != nil)
+            turn.consume(final)
+            turn.consume(event("reasoning", kind: "response_item"))
+            #expect(turn.lastActivity == nil)
+            turn.consume(event("turn_started"))
+            #expect(turn.lastActivity != nil)
+        }
+    }
+
+    @Test func blockingRequestsPauseWorkButAsynchronousQuestionsDoNot() {
+        for request in [
+            event("request_permissions"), event("elicitation_request"), event("apply_patch_approval_request"),
+            event("function_call", kind: "response_item", extra: #","name":"request_permissions""#),
+            event("custom_tool_call", kind: "response_item", extra: #","name":"request_user_input""#)
+        ] {
+            var turn = CodexTurns.Turn()
+            turn.consume(event("task_started"))
+            turn.consume(request)
+            turn.consume(event("token_count"))
+            #expect(turn.lastActivity == nil)
+            turn.consume(event("reasoning", kind: "response_item"))
+            turn.consume(event("function_call", kind: "response_item", extra: #","name":"request_user_input_async""#))
+            #expect(turn.lastActivity != nil)
+        }
     }
 
     @Test func waitingForInputPausesUntilFreshProgress() {
@@ -67,20 +111,19 @@ import Testing
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = dir.appendingPathComponent("rollout-sample.jsonl")
-        try Data().write(to: url)
+        try event("task_started").write(to: url)
         let reader = try FileHandle(forReadingFrom: url)
         defer { try? reader.close() }
         var turns = CodexTurns()
         let pids: Set<Int32> = [getpid()]
         func active(_ time: Date = Date()) -> Bool { turns.workingPIDs(pids, now: time) == pids }
         #expect(!active())
-        #expect(turns.observedPIDs.isEmpty)
 
         let writer = try FileHandle(forWritingTo: url)
+        try writer.truncate(atOffset: 0)
         let start = event("task_started")
         try writer.write(contentsOf: start.dropLast())
         #expect(!active())
-        #expect(turns.observedPIDs == pids)
         try writer.write(contentsOf: start.suffix(1))
         #expect(active())
         #expect(active()) // cached, unchanged
@@ -90,11 +133,11 @@ import Testing
         #expect(active()) // Unchanged partial record preserves the last completed event.
         try writer.write(contentsOf: stop.suffix(1))
         #expect(!active())
-        #expect(turns.observedPIDs == pids)
         try writer.write(contentsOf: event("task_started", date: Date() - CodexTurns.maxSilence - 1))
         #expect(!active())
         try writer.write(contentsOf: event("task_started", date: Date() + 60))
         #expect(!active())
+        #expect(!active(Date() + 70))
         try writer.write(contentsOf: event("task_started"))
         #expect(active())
         #expect(!active(Date() + CodexTurns.maxSilence + 1))
@@ -116,6 +159,31 @@ import Testing
         #expect(active())
         try writer.close()
         #expect(!active())
-        #expect(turns.observedPIDs.isEmpty)
+    }
+
+    @Test func independentWritersShareAProcessWithoutSharingState() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("sessions/2026/01/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func writer(_ name: String) throws -> FileHandle {
+            let url = dir.appendingPathComponent("rollout-\(name).jsonl")
+            try Data().write(to: url)
+            return try FileHandle(forWritingTo: url)
+        }
+        let a = try writer("a"), b = try writer("b")
+        defer { try? b.close() }
+        var turns = CodexTurns()
+        let pids: Set<Int32> = [getpid()]
+        func active() -> Bool { turns.workingPIDs(pids, now: Date()) == pids }
+
+        let start = event("task_started")
+        try a.write(contentsOf: Data([10]) + start + Data(repeating: 32, count: 512 * 1024 - start.count))
+        try b.write(contentsOf: event("task_complete"))
+        #expect(active()) // A complete start exactly at the tail boundary.
+        try a.close()
+        #expect(!active())
+        try b.write(contentsOf: event("task_started"))
+        #expect(active())
     }
 }

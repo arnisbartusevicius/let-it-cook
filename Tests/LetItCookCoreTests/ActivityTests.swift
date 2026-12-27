@@ -42,7 +42,6 @@ import Testing
         e.codexWorking = [10]
         #expect(detector.evaluate(report("codex", service: true, cpu: 0), evidence: e).signals == [10: .codexTurn])
         e.codexWorking = []
-        e.codexObserved = [10]
         for _ in 0..<3 {
             #expect(detector.evaluate(report("codex"), evidence: e).activeCount == 0)
         }
@@ -68,11 +67,11 @@ import Testing
         let server = report("antigravity", service: true)
         for _ in 0..<3 { #expect(detector.evaluate(server).activeCount == 0) }
         var e = Activity.Evidence()
-        e.conversationChanges = ["antigravity"]
+        e.workingConversations = [10]
         #expect(detector.evaluate(server, evidence: e).signals == [10: .conversation])
         let build = report("antigravity", service: true, tool: 0.3)
         #expect(detector.evaluate(build).activeCount == 0)
-        #expect(detector.evaluate(build).signals == [10: .tool])
+        #expect(detector.evaluate(build).signals.isEmpty)
     }
 
     @Test func noRevivalAfterGraceOrClockJump() {
@@ -110,28 +109,6 @@ extension ActivityTrackerTests {
     }
 }
 
-@Suite struct ConversationTests {
-    @Test func growthWhileLiveOnly() throws {
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let dir = base.appendingPathComponent("antigravity/conversations")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
-        let file = dir.appendingPathComponent("1.db")
-        try Data([0]).write(to: file)
-        var tracker = ConversationChanges(base: base)
-        let names: Set<String> = ["antigravity"]
-        #expect(tracker.update(names: names).isEmpty)
-        try Data([1]).write(to: file)
-        #expect(tracker.update(names: names).isEmpty)
-        try Data([1, 2]).write(to: file)
-        #expect(tracker.update(names: names) == names)
-        #expect(tracker.update(names: names).isEmpty)
-        #expect(tracker.update(names: []).isEmpty)
-        try Data([1, 2, 3]).write(to: file)
-        #expect(tracker.update(names: names).isEmpty)
-    }
-}
-
 extension ActivityTests {
     @Test func cliLoadCanShiftFromProcessToTool() {
         var detector = Activity()
@@ -146,26 +123,78 @@ extension ActivityTests {
         e.claudeHooksEnabled = true
         for _ in 0..<3 { #expect(detector.evaluate(report(), evidence: e).activeCount == 0) }
         #expect(detector.evaluate(report(tool: 0.4), evidence: e).activeCount == 0)
+        #expect(detector.evaluate(report(tool: 0.4), evidence: e).signals.isEmpty)
+        e.hookExpired = [.init(id: "a", pid: 10, updated: now - 120)]
+        #expect(detector.evaluate(report(tool: 0.4), evidence: e).signals.isEmpty)
         #expect(detector.evaluate(report(tool: 0.4), evidence: e).signals == [10: .tool])
+        e.hookExpired = []
+        #expect(detector.evaluate(report(tool: 0.4), evidence: e).signals.isEmpty)
     }
 }
 
-extension ConversationTests {
-    @Test func sqliteCheckpointIsNotConversationWork() throws {
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let dir = base.appendingPathComponent("antigravity-cli/conversations")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
-        let db = dir.appendingPathComponent("1.db")
-        let wal = dir.appendingPathComponent("1.db-wal")
-        try Data([0]).write(to: db)
-        try Data([0]).write(to: wal)
-        var tracker = ConversationChanges(base: base)
-        #expect(tracker.update(names: ["agy"]).isEmpty)
-        try Data([0, 1]).write(to: wal)
-        #expect(tracker.update(names: ["agy"]) == ["agy"])
-        try Data([0, 1]).write(to: db)
-        try FileManager.default.removeItem(at: wal)
-        #expect(tracker.update(names: ["agy"]).isEmpty)
+
+extension ActivityTests {
+    @Test(arguments: ["agy", "antigravity", "codex"])
+    func launchAndBackgroundToolsCannotStartGrace(_ name: String) {
+        var detector = Activity()
+        var session = AutoSession()
+        for i in 0..<6 {
+            let sample = report(name, cpu: 2, tool: 1)
+            let activity = detector.evaluate(sample)
+            session.record(activity, at: now + Double(i * 4), grace: 120)
+            #expect(activity.signals.isEmpty)
+            #expect(session.lastActivity == nil)
+        }
+    }
+
+    @Test func conversationBelongsToItsWriterEvenWhenNested() {
+        var detector = Activity()
+        let idle = report("agy").agents[0]
+        let parent = AgentActivity(pid: 20, name: "codex", members: [20: "codex", 21: "agy"],
+                                   isService: true, cpuFraction: 0, isBusy: false)
+        let sample = AgentReport(agents: [idle, parent], hasBaseline: true)
+        var evidence = Activity.Evidence()
+        evidence.workingConversations = [21, 999]
+        let result = detector.evaluate(sample, evidence: evidence)
+        #expect(result.signals == [20: .conversation])
+        #expect(result.signalNames == [20: "agy"])
+        evidence.workingConversations = [20]
+        #expect(detector.evaluate(sample, evidence: evidence).signals.isEmpty)
+    }
+}
+
+extension ActivityTrackerTests {
+    @Test func startupCPUAndSteadyRedrawsDoNotProveWork() {
+        var tracker = ActivityTracker()
+        var detector = Activity()
+        for (i, millis) in [0, 2400, 4000, 4160, 4320, 4480].enumerated() {
+            let sample = p(12, 1, "claude", cpu: UInt64(millis) * 1_000_000, start: t0)
+            let r = tracker.update(samples: [sample], matcher: matcher, now: t0 + Double(i * 4))
+            #expect(detector.evaluate(r).signals.isEmpty)
+        }
+    }
+
+    @Test func sustainedBuildDuringStartupCounts() {
+        var tracker = ActivityTracker()
+        var detector = Activity()
+        for i in 0...2 {
+            let samples = [p(12, 1, "claude", cpu: 0, start: t0),
+                           p(13, 12, "swift-build", cpu: UInt64(i) * second, start: t0)]
+            let r = tracker.update(samples: samples, matcher: matcher, now: t0 + Double(i * 4))
+            let active = detector.evaluate(r)
+            #expect(active.signals[12] == (i == 2 ? .tool : nil))
+        }
+    }
+
+    @Test func idleNestedAgentCannotTriggerFallbackInItsParent() {
+        var tracker = ActivityTracker()
+        let enabled = AgentMatcher(names: ["claude", "agy"])
+        for i in 0...3 {
+            let samples = [p(1_000, 1, "claude", cpu: 0), p(1_001, 1_000, "agy", cpu: UInt64(i) * second),
+                           p(1_002, 1_001, "zsh", cpu: UInt64(i) * second)]
+            let report = tracker.update(samples: samples, matcher: enabled, now: t0 + Double(i * 4))
+            #expect(report.pids(named: "agy") == [1_001])
+            #expect(report.busyCount == 0)
+        }
     }
 }

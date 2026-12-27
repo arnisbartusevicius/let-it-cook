@@ -80,4 +80,29 @@ import Testing
             #expect(!fm.fileExists(atPath: app.backupURL.path))
         }
     }
+
+    @Test func reinstallDoesNotRestartAnOldTurn() throws {
+        try withHome { app in
+            try fm.createDirectory(at: app.sessionsURL, withIntermediateDirectories: true)
+            let marker = app.sessionsURL.appendingPathComponent("session")
+            try Data("42\n".utf8).write(to: marker)
+            try fm.setAttributes([.modificationDate: Date() - 20], ofItemAtPath: marker.path)
+            try app.install()
+            #expect(app.sessions().isEmpty)
+            try Data("43\n".utf8).write(to: marker, options: .atomic)
+            try app.install()
+            #expect(app.sessions().map(\.pid) == [43])
+        }
+    }
+
+    @Test func installPreservesUnrecognizedScript() throws {
+        try withHome { app in
+            try fm.createDirectory(at: app.supportURL, withIntermediateDirectories: true)
+            let other = Data("#!/bin/sh\necho custom".utf8)
+            try other.write(to: app.scriptURL)
+            #expect(throws: ClaudeIntegration.Failure.self) { try app.install() }
+            #expect(try Data(contentsOf: app.scriptURL) == other)
+            #expect(!fm.fileExists(atPath: app.settingsURL.path))
+        }
+    }
 }

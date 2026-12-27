@@ -31,7 +31,6 @@ final class Controller {
     var restoreOnQuit = true { didSet { defaults.set(restoreOnQuit, forKey: Keys.restoreOnQuit) } }
     var lockOnLidClose = true { didSet { defaults.set(lockOnLidClose, forKey: Keys.lockOnLidClose); checkLid() } }
     var agentNamesDraft = ""
-    var editingAgents = false { didSet { if !editingAgents { commitAgentNames() } } }
 
     // Requested mode, policy and verified system state are distinct. A failed switch must
     // never produce a reassuring status icon or a success notification.
@@ -42,6 +41,7 @@ final class Controller {
     private(set) var passwordlessReady = false
     private(set) var loginItemStatus: SMAppService.Status = .notRegistered
     private(set) var working = false
+    private(set) var modePending = true
     private(set) var externallyDisabled = false
     private(set) var restoreFailed = false
     private(set) var powerError: String?
@@ -60,11 +60,13 @@ final class Controller {
     @ObservationIgnored private var monitor = AgentMonitor()
     @ObservationIgnored private var session = AutoSession()
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var manualTimer: WakeTimer?
     @ObservationIgnored private var appNapActivity: NSObjectProtocol?
     @ObservationIgnored private var lidLock = LidLock()
     @ObservationIgnored private var lidMonitor: LidMonitor?
     @ObservationIgnored private var notifiedFailure = false
     @ObservationIgnored private var pendingRestore: Reason?
+    @ObservationIgnored private var ruleRejected = false
 
     static func namesText(in defaults: UserDefaults) -> String {
         defaults.string(forKey: Keys.agentNames) ?? AgentMatcher.defaultNames.joined(separator: ", ")
@@ -76,8 +78,11 @@ final class Controller {
         self.power = power
         self.defaults = defaults
         if let raw = defaults.string(forKey: Keys.mode), let m = Mode(rawValue: raw) { mode = m }
-        onUntil = defaults.object(forKey: Keys.onUntil) as? Date
-        onDuration = defaults.object(forKey: Keys.onDuration) as? TimeInterval
+        if mode == .on {
+            onUntil = defaults.object(forKey: Keys.onUntil) as? Date
+            onDuration = defaults.object(forKey: Keys.onDuration) as? TimeInterval
+            manualTimer = WakeTimer(until: onUntil, duration: onDuration)
+        }
         agentNamesText = Self.namesText(in: defaults)
         agentNamesDraft = agentNamesText
         if defaults.object(forKey: Keys.idleGrace) != nil { idleGraceMinutes = min(120, max(0, defaults.integer(forKey: Keys.idleGrace))) }
@@ -93,7 +98,7 @@ final class Controller {
     func start(automatic: Bool = true) {
         guard !started else { return }
         started = true
-        passwordlessReady = power.ruleInstalled()
+        refreshRuleStatus()
         self.automatic = automatic
         requestTick()
         guard automatic else { return }
@@ -130,7 +135,7 @@ final class Controller {
             )
         }
         var delay = mode == .auto ? Self.tickInterval : 8
-        if mode == .on, let until = onUntil { delay = min(delay, max(0.1, until.timeIntervalSinceNow)) }
+        if let manualTimer { delay = min(delay, max(0.1, manualTimer.remaining())) }
         if case .agentsGrace(let until) = decision.reason { delay = min(delay, max(0.1, until.timeIntervalSinceNow)) }
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.requestTick() }
@@ -142,8 +147,22 @@ final class Controller {
 
     func refreshSettings() {
         guard started else { return }
+        refreshRuleStatus()
         loginItemStatus = LoginItem.status
         claudeHooksInstalled = ClaudeIntegration.isInstalled()
+        // Off stops polling. The settings window still needs the current Mac state.
+        if loop == nil { requestTick() }
+    }
+
+    // File metadata can confirm removal but can't prove sudo will accept the rule.
+    // Remember a denial until the rule goes away or setup verifies its contents.
+    @discardableResult
+    private func refreshRuleStatus() -> Bool {
+        let installed = power.ruleInstalled()
+        if !installed { ruleRejected = false }
+        let ready = installed && !ruleRejected
+        if passwordlessReady != ready { passwordlessReady = ready }
+        return installed
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -165,18 +184,25 @@ final class Controller {
         requestTick()
     }
 
+    var watchesDefaultAgents: Bool {
+        Set(AgentMatcher.parseList(agentNamesDraft)) == Set(AgentMatcher.defaultNames)
+    }
+
     func commitAgentNames() {
         let names = AgentMatcher.parseList(agentNamesDraft)
         var seen: Set<String> = []
         agentNamesDraft = names.filter { seen.insert($0).inserted }.joined(separator: ", ")
         guard agentNamesDraft != agentNamesText else { return }
+        let changed = seen != Set(AgentMatcher.parseList(agentNamesText))
         agentNamesText = agentNamesDraft
+        guard changed else { return }
         resetDetection()
         requestTick()
     }
 
     private func resetDetection() {
         revision += 1
+        if mode == .auto { modePending = true }
         monitor = AgentMonitor()
         session = AutoSession()
         detection = Detection()
@@ -186,7 +212,7 @@ final class Controller {
         guard started else { return }
         externalDisplayConnected = power.externalDisplay()
         if lidLock.update(enabled: lockOnLidClose, lidClosed: power.lidClosed(),
-                          keepingAwake: ownsSetting || (mode != .off && decision.keepAwake),
+                          keepingAwake: ownsSetting,
                           externalDisplayActive: externalDisplayConnected, screenLocked: power.locked(), now: Date()) {
             power.lock()
         }
@@ -194,8 +220,19 @@ final class Controller {
 
     // MARK: User actions
 
+    func endGrace() {
+        guard mode == .auto, case .agentsGrace = decision.reason, ownsSetting, !working, !quitting else { return }
+        // Recheck activity even if a scan just finished. Keep the process baseline.
+        revision += 1
+        modePending = true
+        session = AutoSession()
+        detection.time = nil
+        requestTick()
+    }
+
     func setMode(_ newMode: Mode, for duration: TimeInterval? = nil) {
         guard !working, !quitting else { return }
+        refreshRuleStatus()
         if newMode != .off && !passwordlessReady {
             installPasswordlessRule(then: newMode, duration: duration)
         } else {
@@ -206,10 +243,13 @@ final class Controller {
 
     private func commitMode(_ newMode: Mode, duration: TimeInterval? = nil) {
         pendingRestore = nil
+        modePending = true
         if mode != newMode { resetDetection() } else { revision += 1 }
         mode = newMode
         onDuration = newMode == .on ? duration : nil
-        onUntil = onDuration.map { Date().addingTimeInterval($0) }
+        let now = Date()
+        onUntil = onDuration.map { now.addingTimeInterval($0) }
+        manualTimer = WakeTimer(until: onUntil, duration: onDuration, now: now)
     }
 
     /// Serialize setup, removal and explicit recovery with the loop. Never run two pmset
@@ -238,8 +278,9 @@ final class Controller {
     func installPasswordlessRule(then requestedMode: Mode? = nil, duration: TimeInterval? = nil) {
         perform { [self] in
             let result = await power.install()
-            passwordlessReady = result.ok && power.ruleInstalled()
-            if passwordlessReady {
+            if result.ok { ruleRejected = false }
+            refreshRuleStatus()
+            if result.ok && passwordlessReady {
                 if let requestedMode, !quitting { commitMode(requestedMode, duration: duration) }
             } else if !PowerControl.isUserCancel(result) {
                 settingsError = "Setup failed. \(result.output)"
@@ -250,14 +291,14 @@ final class Controller {
     func removePasswordlessRule() {
         perform { [self] in
             let result = await power.uninstall(ownsSetting)
-            passwordlessReady = power.ruleInstalled()
-            if !passwordlessReady {
+            let installed = refreshRuleStatus()
+            if !installed {
                 commitMode(.off)
                 sleepDisabled = await power.read()
                 if sleepDisabled == false { ownsSetting = false }
                 restoreFailed = ownsSetting
             }
-            if (!result.ok || passwordlessReady) && !PowerControl.isUserCancel(result) {
+            if (!result.ok || installed) && !PowerControl.isUserCancel(result) {
                 settingsError = "Couldn’t remove automatic sleep control. \(result.output)"
             }
         }
@@ -267,7 +308,10 @@ final class Controller {
         quitting = true
         timer?.invalidate()
         await waitForUpdates()
-        guard restoreOnQuit else { return true }
+        // Off, a timer expiry or a safety stop may have been requested just before
+        // quit interrupted the update loop. Finish an existing restore either way.
+        let expired = manualTimer.map { $0.remaining() <= 0 } ?? false
+        guard restoreOnQuit || mode == .off || expired || pendingRestore != nil || restoreFailed else { return true }
         if ownsSetting {
             sleepDisabled = await power.read()
             if sleepDisabled == false { ownsSetting = false }
@@ -321,30 +365,46 @@ final class Controller {
 
     private func tick(interactive: Bool) async {
         let version = revision
+        var pendingScan: (AgentMonitor, Detection)?
         if mode == .auto, detection.time.map({ abs($0.timeIntervalSinceNow) >= 2 }) ?? true {
             let names = AgentMatcher.parseList(agentNamesText)
-            let (next, result) = await scan(monitor, names)
+            pendingScan = await scan(monitor, names)
             guard version == revision, !quitting else { return }
-            monitor = next
-            detection = result
-            session.record(result.activity, at: result.time ?? Date(), grace: TimeInterval(idleGraceMinutes * 60))
         }
 
         let verified = await power.read()
         guard version == revision, !quitting else { return }
+        // Publish activity with its matching sleep decision, even on a slow power read.
+        if let (next, result) = pendingScan {
+            monitor = next
+            detection = result
+            session.record(result.activity, at: result.time ?? Date(), grace: TimeInterval(idleGraceMinutes * 60))
+        }
         sleepDisabled = verified
         if verified == false && ownsSetting { ownsSetting = false }
-        if passwordlessReady && !power.ruleInstalled() { passwordlessReady = false }
+        refreshRuleStatus()
         let now = Date()
-        battery = power.battery()
+        if let manualTimer {
+            let end = manualTimer.deadline(current: onUntil, now: now)
+            if end != onUntil { onUntil = end }
+        }
+        // A transient missing battery sample must not lift a low-battery pause.
+        if let current = power.battery() { battery = current }
         decision = Policy.evaluate(PolicyInput(
             mode: mode, onUntil: onUntil, now: now,
-            activeAgentCount: detection.activity.activeCount, lastAgentActivity: session.lastActivity,
+            activeAgentCount: detection.activity.activeCount, lastAgentActivity: ownsSetting ? session.lastActivity : nil,
             idleGrace: TimeInterval(idleGraceMinutes * 60), battery: battery,
             batteryGuardEnabled: batteryGuard, batteryThreshold: batteryThreshold,
             thermalCritical: power.critical()
         ))
+        // Grace extends an existing override. It can't start one after a pause,
+        // an external restore, or a failed attempt to disable sleep.
+        if mode == .auto && !decision.keepAwake { session = AutoSession() }
         if decision.timerExpired { commitMode(.off) }
+        let appliedRevision = revision
+        defer {
+            if modePending && revision == appliedRevision { modePending = false }
+        }
         checkLid()
         if decision.keepAwake { pendingRestore = nil }
         let action = Reconcile.action(keepAwake: decision.keepAwake, actual: verified, ownsSetting: ownsSetting)
@@ -364,15 +424,16 @@ final class Controller {
                 reportFailure()
                 return
             }
-            if !(await switchSleep(disable: true, interactive: false)) { reportFailure() }
+            let confirmed = await switchSleep(disable: true, interactive: false)
+            if !confirmed && revision == appliedRevision && !quitting { reportFailure() }
         case .restoreSleep:
             if pendingRestore == nil && !interactive { pendingRestore = decision.reason }
-            let restoreRevision = revision
-            guard await switchSleep(disable: false, interactive: false) else {
+            let confirmed = await switchSleep(disable: false, interactive: false)
+            guard !quitting, appliedRevision == revision else { return }
+            guard confirmed else {
                 reportFailure()
                 return
             }
-            guard !quitting, restoreRevision == revision else { return }
             await finishRestore()
         }
     }
@@ -403,7 +464,8 @@ final class Controller {
     @discardableResult
     private func switchSleep(disable: Bool, interactive: Bool) async -> Bool {
         var result = await power.write(disable)
-        if PowerControl.isPasswordRequired(result) || !power.ruleInstalled() { passwordlessReady = false }
+        if PowerControl.isPasswordRequired(result) { ruleRejected = true }
+        refreshRuleStatus()
         if !result.ok && interactive { result = await power.writeWithPrompt(disable) }
         // Remember a successful write even if the following verification fails or the app quits.
         if disable && result.ok { ownsSetting = true }
@@ -414,7 +476,7 @@ final class Controller {
         restoreFailed = !disable && !confirmed
         if confirmed {
             powerError = nil
-            externallyDisabled = false
+            externallyDisabled = sleepDisabled == true && !ownsSetting
             notifiedFailure = false
         } else if !passwordlessReady {
             powerError = "Run setup to allow automatic sleep changes."
@@ -424,5 +486,33 @@ final class Controller {
             powerError = disable ? "Couldn’t keep your Mac awake." : "Couldn’t restore sleep. Try Restore Sleep."
         }
         return confirmed
+    }
+}
+
+// Save a wall-clock deadline across launches. While running, measure elapsed time
+// through sleep and clock changes without extending the requested duration.
+struct WakeTimer {
+    private let started: ContinuousClock.Instant
+    private let initial: TimeInterval
+
+    init?(until: Date?, duration: TimeInterval?, now: Date = .now, instant: ContinuousClock.Instant = .now) {
+        guard until != nil || duration != nil else { return nil }
+        let remaining = until?.timeIntervalSince(now) ?? 0
+        let limit = duration ?? remaining
+        initial = remaining.isFinite && limit.isFinite ? min(remaining, limit) : 0
+        started = instant
+    }
+
+    func remaining(at instant: ContinuousClock.Instant = .now) -> TimeInterval {
+        max(0, initial - started.duration(to: instant) / .seconds(1))
+    }
+
+    func deadline(current: Date?, now: Date, instant: ContinuousClock.Instant = .now) -> Date {
+        let seconds = remaining(at: instant)
+        // Avoid rewriting the persisted deadline on every poll for subsecond drift.
+        if let current, current > now, seconds > 0, abs(current.timeIntervalSince(now) - seconds) < 0.5 {
+            return current
+        }
+        return now.addingTimeInterval(seconds)
     }
 }

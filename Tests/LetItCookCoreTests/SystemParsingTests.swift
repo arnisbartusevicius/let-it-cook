@@ -28,6 +28,11 @@ import Testing
         #expect(Pmset.parseSleepDisabled(" SleepDisabled\t\tmaybe\n") == nil)
     }
 
+    @Test(arguments: ["SleepDisabled 0 extra", "SleepDisabled 0\nSleepDisabled 1", "SleepDisabled\nSleepDisabled 0"])
+    func ambiguousReadingIsNotConfirmation(output: String) {
+        #expect(Pmset.parseSleepDisabled(output) == nil)
+    }
+
     @Test func arguments() {
         #expect(Pmset.arguments(disableSleep: true) == ["-a", "disablesleep", "1"])
         #expect(Pmset.arguments(disableSleep: false) == ["-a", "disablesleep", "0"])

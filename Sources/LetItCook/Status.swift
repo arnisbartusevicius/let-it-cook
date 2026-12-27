@@ -1,8 +1,9 @@
 import Foundation
 import LetItCookCore
 
-struct Status {
-    enum Style { case normal, awake, monitoring, warning, checking }
+struct Status: Equatable {
+    static let checkDelay = Duration.milliseconds(160)
+    enum Style: CaseIterable { case normal, awake, grace, monitoring, warning, checking }
     let style: Style
     let title: String
     let detail: String
@@ -11,28 +12,82 @@ struct Status {
         switch style {
         case .normal: "moon.zzz"
         case .awake: "flame.fill"
+        case .grace: "timer"
         case .monitoring: "flame"
         case .warning: "exclamationmark.triangle"
         case .checking: "clock"
         }
+    }
+
+    static func deadline(_ date: Date, now: Date = Date()) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if Calendar.current.isDate(now, inSameDayAs: date) { return time }
+        if let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: now),
+           Calendar.current.isDate(tomorrow, inSameDayAs: date) { return "\(time) tomorrow" }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+struct WorkingAgent: Identifiable, Equatable {
+    let id: String
+    let count: Int
+    let signal: Activity.Signal
+
+    static func displayName(_ name: String) -> String {
+        switch name {
+        case "claude": "Claude Code"
+        case "codex": "Codex"
+        case "antigravity": "Antigravity"
+        case "agy": "Antigravity CLI"
+        case "gemini": "Gemini CLI"
+        case "opencode": "OpenCode"
+        case "cursor-agent": "Cursor"
+        case "aider": "Aider"
+        case "goose": "Goose"
+        case "droid": "Droid"
+        case "amp": "Amp"
+        case "qwen": "Qwen"
+        default: name
+        }
+    }
+
+    static func groups(in detection: Detection) -> [Self] {
+        var groups: [String: [Activity.Signal]] = [:]
+        for agent in detection.report.agents {
+            guard let signal = detection.activity.signals[agent.pid] else { continue }
+            let name = detection.activity.signalNames[agent.pid] ?? agent.name
+            groups[name, default: []].append(signal)
+        }
+        return groups.compactMap { name, signals -> Self? in
+            guard let first = signals.first else { return nil }
+            return Self(id: name, count: signals.count, signal: first)
+        }.sorted { displayName($0.id).localizedStandardCompare(displayName($1.id)) == .orderedAscending }
     }
 }
 
 extension Controller {
     var status: Status {
         if restoreFailed {
-            return Status(style: .warning, title: "Check sleep settings", detail: "Let It Cook couldn’t confirm normal sleep.")
+            return Status(style: .warning, title: "Check sleep settings", detail: "Couldn’t confirm normal sleep.")
+        }
+        if modePending {
+            let detail = switch mode {
+            case .off: "Confirming normal sleep…"
+            case .auto: "Checking for agent activity…"
+            case .on: "Confirming your Mac will stay awake…"
+            }
+            return Status(style: .checking, title: "Checking sleep", detail: detail)
         }
         if externallyDisabled {
-            return Status(style: .warning, title: "Sleep disabled", detail: "Another app or command is keeping your Mac awake.")
+            return Status(style: .warning, title: "Sleep disabled", detail: "Another process is blocking sleep.")
         }
         guard let actual = sleepDisabled else {
-            return Status(style: .checking, title: "Checking sleep", detail: "Reading your Mac’s power settings…")
+            return Status(style: .warning, title: "Sleep status unknown", detail: "Can’t read your Mac’s power settings.")
         }
         if actual != decision.keepAwake {
             if powerError != nil {
                 return Status(style: .warning, title: actual ? "Sleep disabled" : "Sleep allowed",
-                              detail: "Your selected mode couldn’t take effect.")
+                              detail: "Couldn’t apply the selected mode.")
             }
             return Status(style: .checking, title: "Updating sleep", detail: "Confirming your Mac’s power settings…")
         }
@@ -41,23 +96,24 @@ extension Controller {
         case .off, .expired:
             return Status(style: .normal, title: "Sleep allowed", detail: "Closing the lid works as usual.")
         case .manual(let until):
-            let time = until.map { "until " + $0.formatted(date: .omitted, time: .shortened) } ?? "indefinitely"
-            return Status(style: .awake, title: "Staying awake", detail: "The lid can stay closed \(time).")
+            let limit = until.map { "Until " + Status.deadline($0) } ?? "Even with the lid closed."
+            return Status(style: .awake, title: "Staying awake", detail: limit)
         case .agentsActive(let count):
             let title = count == 1 ? "One agent is working." : "\(count) agents are working."
-            return Status(style: .awake, title: "Staying awake", detail: title + " You can close the lid.")
+            return Status(style: .awake, title: "Staying awake", detail: title)
         case .agentsGrace(let until):
-            return Status(style: .awake, title: "Finishing up", detail: "No active agents. Sleep resumes at \(until.formatted(date: .omitted, time: .shortened)).")
+            return Status(style: .grace, title: "Work finished", detail: "Sleep resumes at \(Status.deadline(until)).")
         case .agentsIdle:
+            if AgentMatcher.parseList(agentNamesText).isEmpty { return warning("Choose at least one agent in Settings.") }
             if detection.time != nil, detection.processCount == 0 {
                 return warning("Couldn’t scan processes. Sleep is allowed.")
             }
-            if AgentMatcher.parseList(agentNamesText).isEmpty { return warning("Choose at least one agent in Settings.") }
-            return Status(style: .monitoring, title: "Waiting for work", detail: "No active agents. Sleep is allowed.")
+            if !passwordlessReady { return warning("Auto needs permission to manage sleep.") }
+            return Status(style: .monitoring, title: "Waiting for work", detail: "Sleep allowed until work starts.")
         case .lowBattery(let percent):
             return warning("Battery at \(percent)%. Plug in to resume.")
         case .thermal:
-            return warning("Your Mac needs to cool down. Sleep is allowed.")
+            return warning("Sleep allowed while your Mac cools.")
         }
     }
 }

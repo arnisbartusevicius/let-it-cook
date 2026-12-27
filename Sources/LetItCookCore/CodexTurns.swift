@@ -5,9 +5,7 @@ import Foundation
 /// Inspect only session files held open for writing by a live Codex process. Never walk the
 /// user's history, persist conversation data, or infer a turn from file modification alone.
 public struct CodexTurns: Sendable {
-    /// Includes idle writers. The absence of a busy turn on one of these is meaningful.
-    public private(set) var observedPIDs: Set<Int32> = []
-    private var cursors: [FileID: Cursor] = [:]
+    private var cursors: [OpenFile.ID: Cursor] = [:]
     private static let tailLimit: UInt64 = 512 * 1024
     static let maxSilence: TimeInterval = 10 * 60
 
@@ -15,19 +13,17 @@ public struct CodexTurns: Sendable {
 
     public mutating func workingPIDs(_ pids: Set<Int32>, now: Date) -> Set<Int32> {
         var active: Set<Int32> = []
-        var next: [FileID: Cursor] = [:]
-        observedPIDs.removeAll(keepingCapacity: true)
+        var next: [OpenFile.ID: Cursor] = [:]
         for pid in pids where pid > 1 {
             var bsd = proc_bsdinfo()
             let size = Int32(MemoryLayout<proc_bsdinfo>.size)
             guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size) == size, bsd.pbi_uid == getuid() else { continue }
             let started = Date(timeIntervalSince1970: Double(bsd.pbi_start_tvsec) + Double(bsd.pbi_start_tvusec) / 1e6)
             let cutoff = max(started, now - Self.maxSilence)
-            for file in Self.rollouts(pid: pid) {
-                observedPIDs.insert(pid)
+            for file in OpenFile.writable(pid: pid) where Self.isRolloutPath(file.path) {
                 guard file.modified >= cutoff else { continue }
                 var cursor = cursors[file.id] ?? Cursor()
-                guard cursor.advance(file) else { continue }
+                guard cursor.advance(file, now: now) else { continue }
                 next[file.id] = cursor
                 if let activity = cursor.turn.lastActivity, activity >= cutoff, activity <= now + 5 {
                     active.insert(pid)
@@ -38,50 +34,10 @@ public struct CodexTurns: Sendable {
         return active
     }
 
-    private struct FileID: Hashable, Sendable {
-        let pid: Int32
-        let device: UInt32
-        let inode: UInt64
-    }
-
-    private struct Rollout {
-        let id: FileID
-        let path: String
-        let size: UInt64
-        let modified: Date
-    }
-
     /// Match the dated session layout even when the user has a custom CODEX_HOME.
     static func isRolloutPath(_ path: String) -> Bool {
         path.hasSuffix(".jsonl") &&
             path.contains(#//sessions/[0-9]{4}/(?:0[1-9]|1[0-2])/(?:0[1-9]|[12][0-9]|3[01])/rollout-[^/]+\.jsonl\z/#)
-    }
-
-    private static func rollouts(pid: Int32) -> [Rollout] {
-        let estimate = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard estimate > 0 else { return [] }
-        let stride = MemoryLayout<proc_fdinfo>.stride
-        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(estimate) / stride + 32)
-        let bytes = fds.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
-        guard bytes > 0 else { return [] }
-
-        var files: [Rollout] = []
-        var node = vnode_fdinfowithpath()
-        let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-        for fd in fds.prefix(Int(bytes) / stride) where fd.proc_fdtype == PROX_FDTYPE_VNODE {
-            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &node, size) == size,
-                  node.pfi.fi_openflags & UInt32(FWRITE) != 0 else { continue }
-            let stats = node.pvip.vip_vi.vi_stat
-            guard stats.vst_mode & S_IFMT == S_IFREG, stats.vst_uid == getuid(), stats.vst_size >= 0 else { continue }
-            let path = withUnsafeBytes(of: &node.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            guard isRolloutPath(path) else { continue }
-            files.append(Rollout(
-                id: FileID(pid: pid, device: stats.vst_dev, inode: stats.vst_ino), path: path,
-                size: UInt64(stats.vst_size),
-                modified: Date(timeIntervalSince1970: Double(stats.vst_mtime) + Double(stats.vst_mtimensec) / 1e9)
-            ))
-        }
-        return files
     }
 
     private struct Cursor: Sendable {
@@ -90,7 +46,7 @@ public struct CodexTurns: Sendable {
         var modified: Date?
         var turn = Turn()
 
-        mutating func advance(_ file: Rollout) -> Bool {
+        mutating func advance(_ file: OpenFile, now: Date) -> Bool {
             if inspectedSize == file.size, modified == file.modified { return true }
             if file.size <= inspectedSize || file.size - offset > tailLimit {
                 // Initial scan, truncation, or a very large write. Don't carry activity across a
@@ -101,7 +57,9 @@ public struct CodexTurns: Sendable {
             modified = file.modified
             if file.size == 0 { return true }
             let skipPartial = file.size - offset > tailLimit
-            let readOffset = skipPartial ? file.size - tailLimit : offset
+            // Include the byte before the tail. A complete line exactly on the boundary
+            // must still be parsed, especially if it contains a stop or approval request.
+            let readOffset = skipPartial ? file.size - tailLimit - 1 : offset
             let count = Int(file.size - readOffset)
 
             let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
@@ -120,7 +78,7 @@ public struct CodexTurns: Sendable {
             }
             let decoder = JSONDecoder()
             while let end = bytes[start...].firstIndex(of: 10) {
-                turn.consume(bytes[start..<end], decoder: decoder)
+                turn.consume(bytes[start..<end], decoder: decoder, now: now)
                 start = end + 1
             }
             offset = readOffset + UInt64(start - bytes.startIndex)
@@ -137,8 +95,11 @@ public struct CodexTurns: Sendable {
                     var phase: String?
                 }
                 var type: String
+                var turn_id: String?
                 var name: String?
                 var item: Item?
+                var role: String?
+                var phase: String?
             }
             var timestamp: String?
             var type: String
@@ -147,35 +108,53 @@ public struct CodexTurns: Sendable {
 
         private(set) var lastActivity: Date?
         private var finished = false
+        private var turnID: String?
 
-        mutating func consume(_ data: Data, decoder: JSONDecoder = JSONDecoder()) {
+        mutating func consume(_ data: Data, decoder: JSONDecoder = JSONDecoder(), now: Date = Date()) {
             guard let record = try? decoder.decode(Record.self, from: data) else { return }
             let payload = record.payload
+            let startsTurn = record.type == "event_msg" && (payload.type == "task_started" || payload.type == "turn_started")
+            if startsTurn {
+                turnID = payload.turn_id
+                lastActivity = nil
+                finished = false
+            } else {
+                // A previous tool or aborted turn can finish after a new prompt was submitted.
+                guard !finished else { return }
+                if let turnID, let id = payload.turn_id, id != turnID { return }
+            }
             switch (record.type, payload.type) {
-            case ("event_msg", "task_complete"), ("event_msg", "turn_aborted"), ("event_msg", "turn_failed"):
+            case ("event_msg", "task_complete"), ("event_msg", "turn_completed"),
+                 ("event_msg", "turn_aborted"), ("event_msg", "turn_failed"),
+                 ("event_msg", "item_completed") where payload.item?.type == "AgentMessage" && payload.item?.phase == "final_answer",
+                 ("response_item", "message") where payload.role == "assistant" && payload.phase == "final_answer":
                 lastActivity = nil
                 finished = true
                 return
             case ("event_msg", "request_user_input"), ("event_msg", "exec_approval_request"),
-                 ("event_msg", "apply_patch_approval_request"),
-                 ("response_item", "function_call") where payload.name == "request_user_input":
+                 ("event_msg", "apply_patch_approval_request"), ("event_msg", "request_permissions"),
+                 ("event_msg", "elicitation_request"):
                 lastActivity = nil
                 return
-            case ("event_msg", "task_started"):
-                finished = false
+            case ("event_msg", "task_started"), ("event_msg", "turn_started"), ("response_item", "reasoning"):
+                break
             case ("event_msg", "item_completed"):
                 guard payload.item?.type == "Reasoning" ||
                         (payload.item?.type == "AgentMessage" && payload.item?.phase == "commentary") else { return }
-            case ("response_item", "reasoning"), ("response_item", "function_call"), ("response_item", "custom_tool_call"):
-                break
+            case ("response_item", "function_call"), ("response_item", "custom_tool_call"):
+                if payload.name == "request_user_input" || payload.name == "request_permissions" {
+                    lastActivity = nil
+                    return
+                }
             default:
                 return
             }
-            // Tool completions and other housekeeping can arrive after task_complete, even
-            // minutes later. Only another explicit task_started may reopen a finished session.
-            guard !finished, let stamp = record.timestamp else { return }
-            lastActivity = (try? Date(stamp, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            guard let stamp = record.timestamp else { return }
+            let time = (try? Date(stamp, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
                 ?? (try? Date(stamp, strategy: .iso8601))
+            // Discard a future timestamp at read time. It can't become work on a later tick.
+            guard let time, time <= now + 5 else { return }
+            lastActivity = time
         }
     }
 }

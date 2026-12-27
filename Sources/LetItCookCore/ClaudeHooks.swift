@@ -169,24 +169,32 @@ public enum HookSessions {
     /// An interrupted turn may have no Stop event. Each tool refreshes this lease,
     /// and the normal Auto grace period still applies after it expires.
     public static let maxAge: TimeInterval = 5 * 60
+    // A build can outlast the ordinary lease. Keep its marker only as corroboration
+    // for a sustained tool process. A Stop or permission prompt removes it immediately.
+    static let maxToolAge: TimeInterval = 60 * 60
 
     // A marker newer than the process snapshot has to wait for the next scan.
     public static func classify(
         _ sessions: [HookSession], now: Date, scanStarted: Date, processStart: (Int32) -> Date?
-    ) -> (busy: [HookSession], stale: [HookSession]) {
-        var busy: [HookSession] = [], stale: [HookSession] = []
+    ) -> (busy: [HookSession], expired: [HookSession], stale: [HookSession]) {
+        var busy: [HookSession] = [], expired: [HookSession] = [], stale: [HookSession] = []
         for s in sessions {
-            guard isValidID(s.id), s.pid > 1, (0..<maxAge).contains(now.timeIntervalSince(s.updated)) else {
+            let age = now.timeIntervalSince(s.updated)
+            guard isValidID(s.id), s.pid > 1, (0..<maxToolAge).contains(age) else {
                 stale.append(s)
                 continue
             }
             if let start = processStart(s.pid), start <= s.updated {
-                busy.append(s)
+                if age < maxAge {
+                    busy.append(s)
+                } else {
+                    expired.append(s)
+                }
             } else if s.updated < scanStarted {
                 stale.append(s)
             }
         }
-        return (busy, stale)
+        return (busy, expired, stale)
     }
 
     public static func parsePid(_ content: String) -> Int32 {
@@ -215,12 +223,14 @@ public enum HookSessions {
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == getuid(), (1...16).contains(info.st_size) else { return nil }
+              info.st_uid == getuid(), info.st_nlink == 1, (1...16).contains(info.st_size) else { return nil }
         var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
         guard read(fd, &bytes, bytes.count) == bytes.count else { return nil }
+        let pid = parsePid(String(decoding: bytes, as: UTF8.self))
+        guard pid > 1 else { return nil }
         let time = info.st_mtimespec
         let date = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
-        return HookSession(id: id, pid: parsePid(String(decoding: bytes, as: UTF8.self)), updated: date)
+        return HookSession(id: id, pid: pid, updated: date)
     }
 
     public static func readSessions(in url: URL, cleanup: Bool = false) -> [HookSession] {

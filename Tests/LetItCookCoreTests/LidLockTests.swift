@@ -35,6 +35,13 @@ import Testing
         #expect(step(lock, at: LidLock.retryInterval + 0.1)) // never saw it locked
     }
 
+    @Test func clockRollbackCannotBlockLockAttempts() {
+        let lock = Box()
+        #expect(step(lock, at: 3600))
+        #expect(step(lock, at: 1))
+        #expect(!step(lock, at: 2))
+    }
+
     @Test func locksAgainAfterLidReopens() {
         let lock = Box()
         _ = step(lock, at: 0)

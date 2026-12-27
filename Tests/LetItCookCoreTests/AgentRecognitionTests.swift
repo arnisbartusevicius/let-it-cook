@@ -53,6 +53,8 @@ import Testing
         #expect(!isService(["codex", "exec", "app-server"]))
         #expect(match(["claude", "--", "mcp"]) == "claude")
         #expect(match(["claude", "-p", "help"]) == "claude")
+        #expect(match(["agy", "-i", "help"]) == "agy")
+        #expect(match(["agy", "--prompt-interactive", "login"]) == "agy")
         #expect(AgentMatcher(names: ["custom"]).match(executablePath: "/bin/python", argv: ["python", "/opt/custom.py"]) == "custom")
     }
 
@@ -72,6 +74,9 @@ import Testing
         ["claude", "doctor"],
         ["agy", "login"],
         ["agy", "server", "status"],
+        ["agy", "--mode", "auto", "server", "status"],
+        ["agy", "--project", "test", "models"],
+        ["opencode", "session", "list"],
         ["gemini-cli", "--help"],
         ["goose", "up"],
         ["goose", "postgres", "database", "up"],
@@ -89,6 +94,7 @@ import Testing
         ["language_server", "--override_ide_name=antigravity"],
         ["agy", "server", "run"],
         ["agy", "--hub"],
+        ["agy", "agentview"],
         ["opencode", "serve"],
     ])
     func servicesAreDistinctFromAgentWork(_ argv: [String]) {

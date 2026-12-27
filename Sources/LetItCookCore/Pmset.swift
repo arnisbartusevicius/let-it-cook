@@ -14,15 +14,17 @@ public enum Pmset {
 
     /// Reads `SleepDisabled` from `pmset -g` output. Returns nil when the line is missing or malformed.
     public static func parseSleepDisabled(_ output: String) -> Bool? {
+        var result: Bool?
         for line in output.split(whereSeparator: \.isNewline) {
             let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard fields.count >= 2, fields[0] == "SleepDisabled" else { continue }
+            guard fields.first == "SleepDisabled" else { continue }
+            guard fields.count == 2, result == nil else { return nil }
             switch fields[1] {
-            case "1": return true
-            case "0": return false
+            case "1": result = true
+            case "0": result = false
             default: return nil
             }
         }
-        return nil
+        return result
     }
 }

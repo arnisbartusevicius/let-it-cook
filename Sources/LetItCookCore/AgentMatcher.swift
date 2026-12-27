@@ -3,6 +3,7 @@ import Foundation
 /// Identifies agent entry points. An agent process can be idle, or host many sessions.
 public struct AgentMatcher: Sendable {
     public static let defaultNames = ["claude", "codex", "gemini", "antigravity", "agy", "aider", "opencode", "goose", "amp", "cursor-agent", "droid", "qwen"]
+    static let sessionAgents: Set<String> = ["agy", "antigravity", "codex"]
 
     public var names: Set<String>
 
@@ -153,7 +154,7 @@ public struct AgentMatcher: Sendable {
             "agent", "agents", "changelog", "conversations", "install", "login", "logout", "mcp",
             "mic-serve", "models", "plugin", "plugins", "remote-control", "update", "usage",
         ],
-        "opencode": ["auth", "completion", "debug", "export", "import", "mcp", "models", "stats", "uninstall", "upgrade"],
+        "opencode": ["auth", "completion", "debug", "export", "import", "mcp", "models", "session", "stats", "uninstall", "upgrade"],
         "gemini": ["extensions", "hooks", "mcp", "skills"],
         // The unrelated SQL migration CLI shares this executable name.
         "goose": [
@@ -167,6 +168,11 @@ public struct AgentMatcher: Sendable {
         "--output-format", "--input-format", "--agent", "--settings", "--effort", "--remote",
     ]
 
+    private static let agyValues: Set<String> = [
+        "--conversation", "--hub-port", "--json-schema", "--log-file", "--mode",
+        "--print-timeout", "--project", "--resume", "-r",
+    ]
+
     private func classify(_ name: String, _ arguments: ArraySlice<String>, server: Bool = false) -> Match? {
         var args = arguments
         var service = server
@@ -178,8 +184,10 @@ public struct AgentMatcher: Sendable {
             if ["-h", "--help", "-V", "--version", "--type=renderer", "--type=utility", "--type=gpu-process"].contains(flag) { return nil }
             if name == "claude" && ["-v", "--claude-in-chrome-mcp", "--chrome-native-host", "--computer-use-mcp"].contains(flag) { return nil }
             if ["claude", "agy", "gemini"].contains(name) && ["-p", "--print", "--prompt"].contains(flag) { prompt = true }
+            if name == "agy" && ["-i", "--prompt-interactive"].contains(flag) { prompt = true }
             if flag == "--acp" || (name == "agy" && flag == "--hub") { service = true }
-            if Self.globalValues.contains(flag) || (name == "codex" && ["-c", "-p", "-s", "-a"].contains(flag)) {
+            if Self.globalValues.contains(flag) || (name == "codex" && ["-c", "-p", "-s", "-a"].contains(flag))
+                || (name == "agy" && Self.agyValues.contains(flag)) {
                 args = args.dropFirst()
             }
         }
@@ -197,7 +205,7 @@ public struct AgentMatcher: Sendable {
         case ("agy", "server"):
             guard args.first == "run" else { return nil }
             service = true
-        case ("agy", "acp"), ("opencode", "serve"), ("opencode", "web"), ("opencode", "acp"),
+        case ("agy", "acp"), ("agy", "agentview"), ("opencode", "serve"), ("opencode", "web"), ("opencode", "acp"),
              ("claude", "remote-control"):
             service = true
         default:

@@ -87,7 +87,7 @@ public struct ActivityTracker: Sendable {
     private var previousTime: Date?
     private let busyThreshold: Double
 
-    public init(busyThreshold: Double = 0.02) {
+    public init(busyThreshold: Double = 0.08) {
         self.busyThreshold = busyThreshold
     }
 
@@ -161,7 +161,10 @@ public struct ActivityTracker: Sendable {
             while let (pid, inTool, excluded) = stack.popLast() {
                 guard visited.insert(pid).inserted, let s = byPid[pid] else { continue }
                 if let member = names[pid] { members[pid] = member }
-                let helper = excluded || (pid != root && Self.isHelper(s))
+                // A nested session can supply its own evidence. Don't credit its
+                // idle background work to the parent CLI's CPU fallback.
+                let nestedSession = names[pid].map(AgentMatcher.sessionAgents.contains) ?? false
+                let helper = excluded || (pid != root && (nestedSession || Self.isHelper(s)))
                 let tool = inTool || (pid != root && Self.isTool(s))
                 if hasBaseline && !helper {
                     let usage = Double(delta(s))
@@ -171,11 +174,15 @@ public struct ActivityTracker: Sendable {
                 for child in children[pid] ?? [] { stack.append((child, tool, helper)) }
             }
             let cpu = hasBaseline ? total / intervalNanos : nil
+            let toolCPU = hasBaseline ? tools / intervalNanos : 0
+            // Ignore the launch burst and first two refreshes of a new CLI.
+            // Explicit work signals and sustained builds need no warm-up.
+            let settled = sample.startTime.map { (previousTime ?? now).timeIntervalSince($0) >= 8 } ?? true
             let service = members.contains { $0.value == name && services.contains($0.key) }
             return AgentActivity(pid: root, name: name, start: sample.startTime, members: members,
                                  isService: service, cpuFraction: cpu,
-                                 toolFraction: hasBaseline ? tools / intervalNanos : 0,
-                                 isBusy: (cpu ?? 0) >= busyThreshold)
+                                 toolFraction: toolCPU,
+                                 isBusy: (cpu ?? 0) >= busyThreshold && (settled || toolCPU >= 0.10))
         }
         return AgentReport(agents: agents, hasBaseline: hasBaseline)
     }

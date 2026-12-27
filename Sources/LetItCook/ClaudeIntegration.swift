@@ -24,12 +24,22 @@ struct ClaudeIntegration: Sendable {
     static func isInstalled() -> Bool { current.installedSettings() != nil }
 
     static func isEnabled() -> Bool {
-        guard let settings = current.installedSettings() else { return false }
-        return settings["disableAllHooks"] != .bool(true)
+        guard let settings = current.installedSettings(), settings["disableAllHooks"] != .bool(true) else { return false }
+        return (try? read(current.scriptURL)) == Data(ClaudeHooks.script.utf8)
     }
 
     static func readSessions(cleanup: Bool = false) -> [HookSession] {
-        HookSessions.readSessions(in: current.sessionsURL, cleanup: cleanup)
+        current.sessions(cleanup: cleanup)
+    }
+
+    func sessions(cleanup: Bool = false) -> [HookSession] {
+        // A previous install may have left a busy marker even though its agent went idle.
+        var info = stat()
+        guard lstat(scriptURL.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == getuid() else { return [] }
+        let stamp = info.st_mtimespec
+        let installed = Date(timeIntervalSince1970: Double(stamp.tv_sec) + Double(stamp.tv_nsec) / 1e9)
+        return HookSessions.readSessions(in: sessionsURL, cleanup: cleanup).filter { $0.updated >= installed }
     }
 
     static func delete(_ sessions: [HookSession]) {
@@ -88,7 +98,14 @@ struct ClaudeIntegration: Sendable {
         guard settings.value["disableAllHooks"] != .bool(true) else { throw Failure("All hooks are disabled in Claude Code.") }
         try ensureDirectory(supportURL)
         try ensureDirectory(sessionsURL)
-        try write(Data(ClaudeHooks.script.utf8), to: scriptURL, mode: 0o700)
+        let script = Data(ClaudeHooks.script.utf8)
+        let existing = try Self.read(scriptURL)
+        if existing != nil, existing != script, existing != Data(ClaudeHooks.disabledScript.utf8) {
+            throw Failure("Check the existing hook script in Application Support.")
+        }
+        if existing != script || installedSettings() == nil {
+            try write(script, to: scriptURL, mode: 0o700)
+        }
         try writeSettings(ClaudeHooks.installing(into: settings.value, scriptPath: scriptURL.path), replacing: settings)
     }
 

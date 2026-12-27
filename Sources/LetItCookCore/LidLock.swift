@@ -28,7 +28,7 @@ public struct LidLock: Sendable {
             return false
         }
         guard enabled, keepingAwake, !confirmedThisClosure else { return false }
-        if let last = lastAttempt, now.timeIntervalSince(last) < Self.retryInterval { return false }
+        if let last = lastAttempt, now >= last, now.timeIntervalSince(last) < Self.retryInterval { return false }
         lastAttempt = now
         return true
     }

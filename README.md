@@ -2,7 +2,7 @@
 
 Keep your MacBook awake with the lid closed while coding agents work.
 
-**Auto** allows sleep two minutes after activity stops. Use **On** for a timer or quiet tasks, and **Off** for normal sleep.
+**Auto** allows sleep two minutes after work ends. Choose **End delay** to skip the countdown. Use **On** for a timer or quiet tasks, and **Off** for normal sleep.
 
 ## Install
 
@@ -14,9 +14,9 @@ Wait for **Staying awake** before closing the lid. Keep your Mac ventilated.
 
 ## Permissions
 
-Administrator approval adds a per-user sudoers rule for toggling sleep and requesting immediate sleep. Before uninstalling, remove it in **Settings → Sleep control** and disable any Claude hooks. To recover if sleep stays disabled, run `sudo pmset -a disablesleep 0`.
+Administrator approval adds a per-user sudoers rule for toggling sleep and requesting immediate sleep. Before uninstalling, remove it in **Settings → General → Sleep Control** and disable any Claude hooks in **Auto Mode**. To recover if sleep stays disabled, run `sudo pmset -a disablesleep 0`.
 
-Detection checks process arguments, Codex events and Antigravity file sizes locally. Optional Claude Code hooks back up and edit `~/.claude/settings.json`.
+Detection runs locally. It checks process arguments, Codex turn events and the latest step status in open Antigravity and `agy` databases. Other tools use sustained CPU activity. Optional Claude Code hooks back up and edit `~/.claude/settings.json`.
 
 ## Build
 

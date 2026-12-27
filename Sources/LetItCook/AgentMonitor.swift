@@ -22,19 +22,22 @@ struct AgentMonitor: Sendable {
 
     private var tracker = ActivityTracker()
     private var codex = CodexTurns()
-    private var changes = ConversationChanges()
+    private var steps = AntigravitySteps()
     private var activity = Activity()
 
     mutating func scan(names: [String], cleanup: Bool = true) -> Detection {
         let start = Date()
+        guard !names.isEmpty else {
+            self = AgentMonitor()
+            return Detection(time: start)
+        }
         let samples = ProcessScanner.snapshot()
         let report = tracker.update(samples: samples, matcher: AgentMatcher(names: names), now: start)
         var evidence = Activity.Evidence()
         evidence.codexWorking = codex.workingPIDs(report.pids(named: "codex"), now: Date())
-        evidence.codexObserved = codex.observedPIDs
-        evidence.conversationChanges = changes.update(names: Set(report.agents.map(\.name)))
+        evidence.workingConversations = steps.workingPIDs(in: report, now: start)
 
-        if names.contains("claude"), ClaudeIntegration.isEnabled() {
+        if names.contains("claude"), (!cleanup || !report.pids(named: "claude").isEmpty), ClaudeIntegration.isEnabled() {
             evidence.claudeHooksEnabled = true
             let markers = ClaudeIntegration.readSessions(cleanup: cleanup)
             if !samples.isEmpty, !markers.isEmpty {
@@ -46,6 +49,7 @@ struct AgentMonitor: Sendable {
                 }
                 if cleanup { ClaudeIntegration.delete(sessions.stale) }
                 evidence.hookBusy = sessions.busy
+                evidence.hookExpired = sessions.expired
             }
         }
 
@@ -69,7 +73,8 @@ struct AgentMonitor: Sendable {
             let cpu = agent.cpuFraction.map { String(format: "%.2f%%", $0 * 100) } ?? "—"
             let kind = agent.isService ? "service" : "CLI"
             let state = scan.activity.signals[agent.pid]?.rawValue ?? "no confirmed work"
-            print("pid \(agent.pid)\t\(agent.name) \(kind)\t\(cpu) CPU\t\(state)")
+            let source = scan.activity.signalNames[agent.pid].map { " (\($0))" } ?? ""
+            print("pid \(agent.pid)\t\(agent.name) \(kind)\t\(cpu) CPU\t\(state)\(source)")
         }
         if scan.report.agents.isEmpty { print("No matching processes.") }
     }

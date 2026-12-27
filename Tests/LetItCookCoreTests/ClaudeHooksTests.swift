@@ -380,11 +380,14 @@ import Testing
         #expect(next.busy == [s])
     }
 
-    @Test func oldMarkerIsStale() {
-        // An interrupted session (no hook fires on Esc) stops counting after maxAge.
-        let s = HookSession(id: "a", pid: 42, updated: now - HookSessions.maxAge - 1)
-        let r = HookSessions.classify([s], now: now, scanStarted: scan) { _ in .distantPast }
-        #expect(r.stale == [s])
+    @Test func expiredMarkerRequiresLiveToolEvidence() {
+        let s = HookSession(id: "a", pid: 42, updated: now - HookSessions.maxAge)
+        let live = HookSessions.classify([s], now: now, scanStarted: scan) { _ in now - 3600 }
+        #expect(live.busy.isEmpty && live.expired == [s] && live.stale.isEmpty)
+        let reused = HookSessions.classify([s], now: now, scanStarted: scan) { _ in now - 10 }
+        #expect(reused.busy.isEmpty && reused.expired.isEmpty && reused.stale == [s])
+        let dead = HookSessions.classify([s], now: now, scanStarted: scan) { _ in nil }
+        #expect(dead.busy.isEmpty && dead.expired.isEmpty && dead.stale == [s])
     }
 
     @Test(arguments: [Int32(-1), 0, 1]) func unknownPidNeverCounts(_ pid: Int32) {
@@ -393,9 +396,9 @@ import Testing
     }
 
     @Test func futureAndExpiredMarkersNeverCount() {
-        let sessions = [now + 5, now - HookSessions.maxAge].map { HookSession(id: "a", pid: 42, updated: $0) }
+        let sessions = [now + 5, now - HookSessions.maxToolAge].map { HookSession(id: "a", pid: 42, updated: $0) }
         let result = HookSessions.classify(sessions, now: now, scanStarted: scan) { _ in .distantPast }
-        #expect(result.busy.isEmpty && result.stale == sessions)
+        #expect(result.busy.isEmpty && result.expired.isEmpty && result.stale == sessions)
     }
 
     @Test func cleanupPreservesAReplacementAndIgnoresUnsafeFiles() throws {
@@ -405,6 +408,10 @@ import Testing
         defer { try? fm.removeItem(at: dir) }
         let file = dir.appendingPathComponent("session")
         try Data("42\n".utf8).write(to: file)
+        try Data("notes".utf8).write(to: dir.appendingPathComponent("README"))
+        let shared = dir.appendingPathComponent("shared")
+        try Data("99\n".utf8).write(to: shared)
+        try fm.linkItem(at: shared, to: dir.appendingPathComponent("another"))
         try fm.createSymbolicLink(at: dir.appendingPathComponent("linked"), withDestinationURL: file)
         try fm.createDirectory(at: dir.appendingPathComponent("folder"), withIntermediateDirectories: false)
         try Data(repeating: 49, count: 100).write(to: dir.appendingPathComponent("oversize"))
@@ -424,6 +431,8 @@ import Testing
             try #require(flock(fd, LOCK_UN) == 0)
             HookSessions.delete(current, in: dir)
             #expect(!fm.fileExists(atPath: file.path))
+            #expect(fm.fileExists(atPath: shared.path))
+            #expect(fm.fileExists(atPath: dir.appendingPathComponent("README").path))
         }
     }
 

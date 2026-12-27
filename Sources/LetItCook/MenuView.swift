@@ -1,227 +1,314 @@
 import LetItCookCore
 import SwiftUI
 
+// Replace outgoing text immediately. Crossfading two sets of controls
+// leaves overlapping labels when a power check finishes mid-transition.
+private struct Arrival: ViewModifier {
+    let entering: Bool
+
+    func body(content: Content) -> some View {
+        content.opacity(entering ? 0.55 : 1).offset(y: entering ? 3 : 0)
+    }
+}
+
+extension AnyTransition {
+    static var exchange: AnyTransition {
+        .asymmetric(
+            insertion: .modifier(active: Arrival(entering: true), identity: Arrival(entering: false)),
+            removal: .identity
+        )
+    }
+}
+
 struct MenuView: View {
     let controller: Controller
     let openSettings: () -> Void
-    private static let durations: [(label: String, seconds: TimeInterval?)] = [
-        ("Until turned off", nil), ("1 hour", 3600), ("2 hours", 7200), ("4 hours", 14400), ("8 hours", 28800)
-    ]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static let size = CGSize(width: 332, height: 205 + ModePicker.height)
+
+    private enum Row: Equatable {
+        case working, restore, setup, error, shortcuts, duration, monitoring, activity, grace
+    }
+
+    enum DurationChoice: Hashable {
+        case indefinite, timed(TimeInterval), custom
+
+        static let presets: [(label: String, choice: Self)] = [
+            ("Until turned off", .indefinite), ("15 minutes", .timed(900)), ("30 minutes", .timed(1800)),
+            ("1 hour", .timed(3600)), ("2 hours", .timed(7200)), ("4 hours", .timed(14400)), ("8 hours", .timed(28800))
+        ]
+
+        init(until: Date?, duration: TimeInterval?) {
+            guard until != nil else { self = .indefinite; return }
+            if let duration, Self.presets.contains(where: { $0.choice == .timed(duration) }) {
+                self = .timed(duration)
+            } else {
+                self = .custom
+            }
+        }
+    }
+
+    private var fade: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 15) {
-                header
-                modes
-                if controller.mode == .on { duration }
-                if controller.mode == .auto { activity }
-                notice
-            }
-            .padding(18)
-            Divider()
-            footer.padding(.horizontal, 15).padding(.vertical, 10)
-        }
-        .frame(width: 350)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var header: some View {
-        let status = controller.status
-        let color: Color = switch status.style {
-        case .normal: .indigo
-        case .monitoring: .orange
-        case .awake: .init(red: 0.96, green: 0.31, blue: 0.10)
-        case .warning: .orange
-        case .checking: .secondary
-        }
-        return HStack(alignment: .center, spacing: 12) {
-            Image(systemName: status.style == .normal ? "moon.zzz.fill" : status.barIcon)
-                .font(.system(size: 21, weight: .medium))
-                .foregroundStyle(color)
-                .frame(width: 44, height: 44)
-                .background(color.opacity(0.13), in: Circle())
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(status.title).font(.system(size: 17, weight: .semibold))
-                Text(status.detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var modes: some View {
-        HStack(spacing: 3) {
-            modeButton(.off, "Off", "moon", "Allow normal sleep")
-            modeButton(.auto, "Auto", "waveform.path.ecg", "Stay awake while agents work")
-            modeButton(.on, "On", "flame", "Stay awake even with the lid closed")
-        }
-        .padding(3)
-        .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 12))
-        .disabled(controller.working)
-    }
-
-    private func modeButton(_ mode: Mode, _ title: String, _ symbol: String, _ hint: String) -> some View {
-        let selected = controller.mode == mode
-        return Button {
-            if !selected { controller.setMode(mode) }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: symbol).accessibilityHidden(true)
-                Text(title)
-            }
-            .font(.system(size: 13, weight: selected ? .semibold : .medium))
-            .frame(maxWidth: .infinity, minHeight: 31)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(ModeButtonStyle(selected: selected))
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint(hint)
-        .help(hint)
-    }
-
-    private var duration: some View {
-        HStack {
-            Label("Stay awake for", systemImage: "timer")
-                .foregroundStyle(.secondary)
-            Spacer()
-            Picker("Stay awake for", selection: Binding(
-                get: { controller.onDuration },
-                set: { controller.setMode(.on, for: $0) }
-            )) {
-                ForEach(Self.durations, id: \.label) { item in
-                    Text(item.label).tag(item.seconds)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
-            .disabled(controller.working)
-        }
-    }
-
-    private var activeNames: [String] {
-        let active = controller.detection.activity.signals
-        let agents = controller.detection.report.agents.filter { active[$0.pid] != nil }
-        return Dictionary(grouping: agents, by: \.name).keys.sorted()
-    }
-
-    @ViewBuilder private var activity: some View {
-        let names = activeNames
-        if !names.isEmpty {
-            VStack(spacing: 9) {
-                ForEach(names.prefix(3), id: \.self) { name in
-                    let agents = controller.detection.report.agents.filter { $0.name == name }
-                    let signals = agents.compactMap { controller.detection.activity.signals[$0.pid] }
-                    HStack(spacing: 7) {
-                        Circle().fill(.green).frame(width: 7, height: 7)
-                        Text(Self.displayName(name)).lineLimit(1).fontWeight(.medium)
-                        Spacer(minLength: 4)
-                        Text(signals.count > 1 ? "\(signals.count) working" : signals.first?.rawValue ?? "")
-                            .foregroundStyle(.secondary).fixedSize()
-                    }
-                }
-                if names.count > 3 { Text("And \(names.count - 3) more").foregroundStyle(.secondary) }
+        let row = detailRow(controller.status)
+        VStack(spacing: 0) {
+            SleepHeader(controller: controller)
+            ModePicker(selection: controller.mode) { controller.setMode($0) }
+                .disabled(controller.working)
+            ZStack {
+                detail(row)
+                    .id(row)
+                    .transition(reduceMotion ? .identity : .exchange)
             }
             .font(.callout)
-            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity)
+            .frame(height: 48)
+            .padding(.horizontal, 3)
+            .animation(fade, value: row)
+            Divider()
+            footer.padding(.horizontal, -7)
+                .frame(maxHeight: .infinity)
+                .padding(.bottom, 4)
+        }
+        .padding(.horizontal, 13)
+        .frame(width: Self.size.width, height: Self.size.height)
+    }
+
+    private func detailRow(_ status: Status) -> Row {
+        if controller.working { return .working }
+        if controller.externallyDisabled || controller.restoreFailed { return .restore }
+        if !controller.passwordlessReady { return .setup }
+        if controller.powerError != nil { return .error }
+        switch controller.mode {
+        case .off: return .shortcuts
+        case .on: return .duration
+        case .auto:
+            switch status.style {
+            case .grace: return .grace
+            case .awake: return .activity
+            default: return .monitoring
+            }
         }
     }
 
-    private static func displayName(_ name: String) -> String {
-        switch name {
-        case "claude": "Claude Code"
-        case "codex": "Codex"
-        case "antigravity": "Antigravity"
-        case "agy": "Antigravity CLI"
-        case "gemini": "Gemini CLI"
-        case "opencode": "OpenCode"
-        case "cursor-agent": "Cursor"
-        default: name
-        }
-    }
-
-    @ViewBuilder private var notice: some View {
-        if controller.working {
+    @ViewBuilder private func detail(_ row: Row) -> some View {
+        switch row {
+        case .shortcuts: shortcuts
+        case .duration: duration
+        case .monitoring: monitoring
+        case .activity:
+            let agents = WorkingAgent.groups(in: controller.detection)
+            if agents.isEmpty { monitoring } else { activity(agents) }
+        case .grace:
+            if case .agentsGrace(let until) = controller.decision.reason { delay(until) }
+        case .working:
             HStack {
                 ProgressView().controlSize(.small)
                 Text("Updating settings…").foregroundStyle(.secondary)
             }
-        } else if controller.externallyDisabled || controller.restoreFailed {
-            Button("Restore Sleep") { controller.restoreSleepNow() }
-        } else if !controller.passwordlessReady {
-            HStack(spacing: 12) {
-                Text("On and Auto need one-time administrator approval.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
+        case .restore:
+            HStack {
+                notice("Return control to macOS.")
+                Spacer(minLength: 4)
+                Button("Restore Sleep") { controller.restoreSleepNow() }
+                    .help("Clear the sleep override for this Mac")
+            }
+        case .setup:
+            HStack {
+                notice("Allow sleep control to use Auto and On.")
+                Spacer(minLength: 4)
                 Button("Set Up…") { controller.installPasswordlessRule() }
             }
-        }
-        if let message = controller.powerError ?? controller.settingsError {
-            Label(message, systemImage: "exclamationmark.triangle")
-                .font(.callout).foregroundStyle(.secondary)
-                .lineLimit(3).help(message)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        if controller.sleepDisabled == true && !controller.externallyDisabled {
-            if controller.externalDisplayConnected && controller.lockOnLidClose {
-                safetyNote("Lid lock paused for an external display.")
-            } else if !controller.lockOnLidClose || !controller.screenLockAvailable {
-                safetyNote("Let It Cook won’t lock the screen on close.")
+        case .error:
+            HStack {
+                if controller.sleepDisabled == nil {
+                    Text("Retrying automatically").foregroundStyle(.secondary)
+                } else {
+                    notice("Couldn’t change sleep settings.")
+                }
+                Spacer(minLength: 0)
+                Button("Retry Now") { controller.requestTick() }
             }
         }
     }
 
-    private func safetyNote(_ text: String) -> some View {
-        Label(text, systemImage: "lock.open").font(.callout).foregroundStyle(.secondary)
+    private func notice(_ fallback: String) -> some View {
+        let message = controller.powerError ?? fallback
+        return Text(message).foregroundStyle(.secondary)
+            .lineLimit(2).help(message).accessibilityLabel(message)
+    }
+
+    private var shortcuts: some View {
+        HStack(spacing: 5) {
+            Text("Stay awake for").foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            ForEach([15, 30, 60, 120], id: \.self) { minutes in
+                let label = minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h"
+                let duration = Duration.seconds(minutes * 60)
+                let hint = "Stay awake for " + duration.formatted(.units(allowed: [.hours, .minutes], width: .wide))
+                Button { controller.setMode(.on, for: TimeInterval(minutes * 60)) } label: {
+                    Text(label).fontWeight(.medium)
+                        .frame(width: 44, height: 27)
+                        .background(.primary.opacity(0.055), in: Capsule(style: .circular))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TimerButtonStyle())
+                .accessibilityLabel(hint)
+                .help(hint)
+            }
+        }
+    }
+
+    private var duration: some View {
+        let selected = DurationChoice(until: controller.onUntil, duration: controller.onDuration)
+        return HStack(spacing: 6) {
+            Image(systemName: "timer").foregroundStyle(.secondary)
+            if let until = controller.onUntil {
+                Text(timerInterval: min(Date(), until)...until, countsDown: true)
+                    .monospacedDigit().fontWeight(.medium)
+                    .accessibilityHint("Time remaining")
+            } else {
+                Text("Duration").foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            durationPicker(selected)
+                .labelsHidden()
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .fixedSize()
+                .accessibilityHint("Change how long your Mac stays awake")
+        }
+    }
+
+    private func durationPicker(_ selected: DurationChoice) -> some View {
+        Picker("Duration", selection: Binding(
+            get: { selected },
+            set: { choice in
+                switch choice {
+                case .indefinite: controller.setMode(.on)
+                case .timed(let seconds): controller.setMode(.on, for: seconds)
+                case .custom: break
+                }
+            }
+        )) {
+            ForEach(DurationChoice.presets, id: \.choice) { item in
+                Text(item.label).tag(item.choice)
+            }
+            if selected == .custom {
+                Text("Custom timer").tag(DurationChoice.custom).disabled(true)
+            }
+        }
+    }
+
+    private func delay(_ until: Date) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "timer").foregroundStyle(.orange)
+            Text("Sleep in")
+            Text(timerInterval: min(Date(), until)...until, countsDown: true)
+                .monospacedDigit().fontWeight(.medium)
+            Spacer(minLength: 4)
+            Button("End delay") { controller.endGrace() }
+                .help("Allow sleep now and keep watching for work")
+        }
+    }
+
+    private var monitoring: some View {
+        let count = AgentMatcher.parseList(controller.agentNamesText).count
+        let minutes = controller.idleGraceMinutes
+        return HStack(spacing: 7) {
+            Image(systemName: "terminal")
+            Text(count == 1 ? "1 agent selected" : "\(count) agents selected")
+            Spacer()
+            Text(minutes == 0 ? "No delay" : "\(minutes) min delay")
+                .help("How long to stay awake after work stops")
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private func activity(_ agents: [WorkingAgent]) -> some View {
+        let names = agents.map { WorkingAgent.displayName($0.id) }
+        let details = zip(names, agents).map { name, agent in
+            "\(name) · \(agent.count > 1 ? "\(agent.count) working" : agent.signal.rawValue)"
+        }
+        return HStack(spacing: 8) {
+            Circle().fill(.green).frame(width: 7, height: 7)
+                .overlay(Circle().stroke(.green.opacity(0.15), lineWidth: 4))
+            Text(names.prefix(2).joined(separator: ", ")).fontWeight(.medium).lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+            if names.count > 2 {
+                Text("+\(names.count - 2) more").foregroundStyle(.secondary)
+            } else if names.count == 1, let agent = agents.first {
+                Text(agent.count > 1 ? "\(agent.count) working" : agent.signal.rawValue)
+                    .foregroundStyle(.secondary).fixedSize()
+            }
+        }
+        .help(details.joined(separator: "\n"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(details.joined(separator: ", "))
     }
 
     private var footer: some View {
-        HStack(spacing: 9) {
+        VStack(spacing: 0) {
             Button(action: openSettings) {
-                Label("Settings…", systemImage: "gearshape")
+                HStack {
+                    if controller.settingsError != nil {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    } else {
+                        Image(systemName: "gearshape").frame(width: 16).foregroundStyle(.secondary)
+                    }
+                    Text("Settings…")
+                    Spacer()
+                    Text("⌘,").foregroundStyle(.secondary).accessibilityHidden(true)
+                }
             }
             .keyboardShortcut(",")
-            .buttonStyle(.borderless)
-            .foregroundStyle(.primary)
-            Spacer()
-            if let battery = controller.battery {
-                let level = Int((Double(battery.percent) / 25).rounded()) * 25
-                Image(systemName: battery.isCharging ? "battery.100percent.bolt" : "battery.\(level)percent")
-                    .accessibilityHidden(true)
-                Text("\(battery.percent)%").monospacedDigit().padding(.leading, -5)
-                    .help(battery.onBattery ? "On battery" : "Connected to power")
-            }
-            Divider().frame(height: 13).padding(.horizontal, 2)
+            .help(controller.settingsError ?? "Settings (⌘,)")
             Button { (NSApp.delegate as? AppDelegate)?.requestQuit() } label: {
-                Image(systemName: "power").font(.system(size: 13, weight: .medium))
-                    .frame(width: 20, height: 20).contentShape(Rectangle())
+                HStack {
+                    Image(systemName: "power").frame(width: 16).foregroundStyle(.secondary)
+                    Text("Quit Let It Cook")
+                    Spacer()
+                    Text("⌘Q").foregroundStyle(.secondary).accessibilityHidden(true)
+                }
             }
-            .buttonStyle(.borderless)
             .keyboardShortcut("q")
-            .accessibilityLabel("Quit Let It Cook")
-            .help("Quit Let It Cook (⌘Q)")
         }
-        .font(.callout)
-        .foregroundStyle(.secondary)
+        .buttonStyle(CommandStyle())
     }
 }
 
-private struct ModeButtonStyle: ButtonStyle {
-    let selected: Bool
-    @Environment(\.colorScheme) private var scheme
+private struct CommandStyle: ButtonStyle {
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(selected ? .primary : .secondary)
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 9)
-                        .fill(scheme == .dark ? Color(white: 0.34) : .white)
-                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
-                } else if configuration.isPressed {
-                    RoundedRectangle(cornerRadius: 9).fill(.primary.opacity(0.08))
-                }
-            }
+            .font(.body)
+            .padding(.horizontal, 9)
+            .frame(height: 31)
+            .contentShape(Rectangle())
+            .background(.primary.opacity(configuration.isPressed ? 0.14 : hovered ? 0.08 : 0),
+                        in: RoundedRectangle(cornerRadius: 7))
+            .onHover { hovered = $0 }
+            .onDisappear { hovered = false }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: hovered)
+    }
+}
+
+private struct TimerButtonStyle: ButtonStyle {
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(.primary.opacity(configuration.isPressed ? 0.10 : hovered ? 0.055 : 0),
+                        in: Capsule(style: .circular))
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+            .onHover { hovered = $0 }
     }
 }
