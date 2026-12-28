@@ -21,7 +21,7 @@ import Testing
         return Data((json + "\n").utf8)
     }
 
-    @Test(arguments: ["task_complete", "turn_completed", "turn_aborted", "turn_failed"])
+    @Test(arguments: ["task_complete", "turn_completed", "turn_aborted", "turn_failed", "task_aborted", "task_failed"])
     func terminalEventsStopEvenWhenToolsArriveLate(terminal: String) {
         var turn = CodexTurns.Turn()
         turn.consume(event("task_started"))
@@ -102,6 +102,163 @@ import Testing
         #expect(turn.lastActivity == nil)
         turn.consume(event("item_completed", extra: #","item":{"type":"AgentMessage","phase":"commentary"}"#))
         #expect(turn.lastActivity != nil)
+    }
+
+    @Test func compactionNeedsLiveEvidenceAndRespectsTerminalStates() {
+        let start = Date()
+        let id = #","turn_id":"A""#
+        let compaction = #","item":{"type":"ContextCompaction"}"#
+        var turn = CodexTurns.Turn()
+        let completed = event("item_completed", extra: id + compaction, date: start + 153)
+        let summary = Data(#"{"timestamp":"\#((start + 152).ISO8601Format())","type":"compacted","payload":{"replacement_history":[{"type":"task_started"}]}}"#.utf8)
+        turn.consume(summary, now: start + 153)
+        turn.consume(completed, now: start + 153)
+        #expect(turn.lastActivity == nil)
+        turn.consume(event("task_started", extra: id, date: start), now: start)
+        let first = turn.lastActivity
+        turn.consume(event("item_started", extra: #","turn_id":"B""# + compaction, date: start + 30), now: start + 30)
+        #expect(turn.lastActivity == first)
+        turn.consume(event("item_started", extra: id + compaction, date: start + 90), now: start + 90)
+        #expect(turn.lastActivity?.timeIntervalSince(start) ?? 0 > 89)
+        turn.consume(summary, now: start + 153)
+        #expect(turn.lastActivity?.timeIntervalSince(start) ?? 0 > 150)
+        turn.consume(completed, now: start + 153)
+        #expect(turn.lastActivity?.timeIntervalSince(start) ?? 0 > 152)
+        for stop in ["request_user_input", "exec_approval_request", "turn_aborted", "turn_failed", "task_complete"] {
+            turn.consume(event("task_started", extra: id))
+            turn.consume(event(stop, extra: id))
+            turn.consume(summary, now: start + 153)
+            turn.consume(completed, now: start + 153)
+            turn.consume(event("function_call_output", kind: "response_item"))
+            #expect(turn.lastActivity == nil)
+        }
+    }
+
+    @Test func lateResultsCannotReviveLostEvidenceOrRollBackTheClock() {
+        let now = Date()
+        for result in [
+            event("context_compacted", date: now),
+            event("function_call_output", kind: "response_item", date: now),
+            event("custom_tool_call_output", kind: "response_item", date: now)
+        ] {
+            var replay = CodexTurns.Turn(started: now - 60)
+            replay.consume(event("task_started", date: now - 90), now: now)
+            replay.consume(result, now: now)
+            #expect(replay.lastActivity == nil)
+
+            var turn = CodexTurns.Turn()
+            turn.consume(event("task_started", date: now - CodexTurns.maxSilence - 1), now: now)
+            let expired = turn.lastActivity
+            turn.consume(result, now: now)
+            #expect(turn.lastActivity == expired)
+            turn.consume(event("task_started", date: now + 30), now: now + 30)
+            let fresh = turn.lastActivity
+            turn.consume(result, now: now + 30)
+            #expect(turn.lastActivity == fresh)
+        }
+    }
+
+    @Test func aTurnIdentifiedMidStreamIgnoresAnotherTurnsStop() {
+        var turn = CodexTurns.Turn()
+        turn.consume(event("item_completed", extra: #","turn_id":"A","item":{"type":"Reasoning"}"#))
+        turn.consume(event("turn_aborted", extra: #","turn_id":"B""#))
+        #expect(turn.lastActivity != nil)
+        turn.consume(event("task_complete", extra: #","turn_id":"A""#))
+        #expect(turn.lastActivity == nil)
+    }
+
+    @Test func burstsOfImagesAndCompactedHistoryPreserveTheOuterTurn() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("sessions/2026/12/28")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = dir.appendingPathComponent("rollout-burst.jsonl")
+        try event("task_complete").write(to: url)
+        let writer = try FileHandle(forWritingTo: url)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        var tracker = CodexTurns()
+        let pids: Set<Int32> = [getpid()]
+        func working(_ time: Date = Date()) -> Bool { tracker.workingPIDs(pids, now: time) == pids }
+        #expect(!working())
+        let now = Date()
+        let image = String(repeating: "A", count: 3_731_442)
+        let attachment = event("message", kind: "response_item",
+                               extra: #","id":"msg_123","role":"user","content":"\#(image)""#)
+        let output = event("function_call_output", kind: "response_item",
+                           extra: #","call_id":"c","output":"\#(image)""#, date: now + 120)
+        let summary = Data((#"{"timestamp":"\#((now + 240).ISO8601Format())","ordinal":123,"type":"compacted","payload":{"replacement_history":[{"type":"task_complete"},{"type":"task_started"}],"message":"\#(image)"}}"# + "\n").utf8)
+        try writer.write(contentsOf: event("task_started", date: now) + attachment + event("function_call", kind: "response_item"))
+        for _ in 0..<5 { try writer.write(contentsOf: output) }
+        try writer.write(contentsOf: event("token_count"))
+        #expect(working(now + 153))
+        tracker = CodexTurns()
+        #expect(working(now + 153))
+        try writer.write(contentsOf: summary.dropLast())
+        try FileManager.default.setAttributes([.modificationDate: now + 240], ofItemAtPath: url.path)
+        // Neither the old start nor a partial summary can account for this.
+        #expect(working(now + 690))
+        #expect(!working(now + 730))
+        try writer.write(contentsOf: summary.suffix(1))
+        try FileManager.default.setAttributes([.modificationDate: now + 241], ofItemAtPath: url.path)
+        #expect(working(now + 730))
+        try writer.write(contentsOf: event("turn_aborted") + summary + attachment + output)
+        #expect(!working(now + 241))
+        tracker = CodexTurns()
+        #expect(!working(now + 241))
+        // Many large outputs can arrive between two polls, even exceeding
+        // the cold recovery window. Consume every new event in order.
+        try writer.write(contentsOf: event("task_started", date: now))
+        for _ in 0..<10 { try writer.write(contentsOf: output) }
+        #expect(working(now + 153))
+        try writer.write(contentsOf: event("task_complete"))
+        #expect(!working())
+    }
+
+    @Test func quietCompactionAfterImageOutputSurvivesWarmAndColdScans() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("sessions/2026/12/28")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = dir.appendingPathComponent("rollout-images.jsonl")
+        try event("task_started").write(to: url)
+        let writer = try FileHandle(forWritingTo: url)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        var tracker = CodexTurns()
+        let pids: Set<Int32> = [getpid()]
+        func working(_ time: Date = Date()) -> Bool { tracker.workingPIDs(pids, now: time) == pids }
+        #expect(working())
+        let now = Date()
+        let stamp = now.ISO8601Format(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        let header = #"{"timestamp":"\#(stamp)","ordinal":123,"type":"response_item","payload":{"type":"custom_tool_call_output","output":""#
+        let output = Data((header + String(repeating: "A", count: 3_731_442) + "\"}}\n").utf8)
+        let headerRecognized = CodexTurns.Turn.bulkHeader(output) != nil
+        #expect(headerRecognized)
+        try writer.write(contentsOf: event("custom_tool_call", kind: "response_item"))
+        try writer.write(contentsOf: output.dropLast())
+        #expect(working())
+        try writer.write(contentsOf: output.suffix(1) + event("token_count"))
+        #expect(working(now + 153))
+        tracker = CodexTurns()
+        #expect(working(now + 153))
+        #expect(!working(now + CodexTurns.maxSilence + 2))
+        // Stops before, after or between image records must still win.
+        for stop in ["task_complete", "request_permissions", "turn_aborted"] {
+            try writer.write(contentsOf: event("task_started") + output + event(stop) + output + event("token_count"))
+            #expect(!working())
+            tracker = CodexTurns()
+            #expect(!working())
+        }
+        try writer.write(contentsOf: event("task_started") + output)
+        #expect(working())
+        try writer.write(contentsOf: event("task_complete"))
+        #expect(!working())
+        try writer.write(contentsOf: event("task_started") + output + event("reasoning", kind: "response_item"))
+        #expect(working())
+        try writer.write(contentsOf: event("message", kind: "response_item",
+                                           extra: #","role":"assistant","content":"\#(String(repeating: "x", count: 650_000))","phase":"final_answer""#))
+        #expect(!working())
     }
 
     // Exercise libproc against this test process, using only a temporary file we open here.

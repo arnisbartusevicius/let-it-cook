@@ -351,6 +351,70 @@ import Testing
     let now = Date(timeIntervalSince1970: 100_000)
     var scan: Date { now - 1 }
 
+    @Test func aSilentTurnNeedsTheSameLiveClaudeSession() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("42.json")
+        let marker = HookSession(id: "a", pid: 42, updated: now - 1200)
+        func read(_ status: String, _ extra: String = "") throws -> [Int32: ClaudeSessionState] {
+            let json = #"{"pid":42,"sessionId":"a","startedAt":96000000,"status":"\#(status)","statusUpdatedAt":98799000\#(extra)}"#
+            try Data(json.utf8).write(to: file)
+            return ClaudeSessionState.read(in: dir, pids: [42], starts: [42: now - 4001], now: now)
+        }
+        let live = try read("busy")
+        let quiet = HookSessions.classify([marker], now: now, scanStarted: scan, live: live) { _ in now - 4001 }
+        #expect(quiet.busy == [marker])
+        // Stop and permission hooks delete the marker. Cached busy metadata cannot recreate it.
+        let stopped = HookSessions.classify([], now: now, scanStarted: scan, live: live) { _ in now - 4001 }
+        #expect(stopped.busy.isEmpty)
+        let previous = HookSession(id: "b", pid: 42, updated: marker.updated)
+        let other = HookSessions.classify([previous], now: now, scanStarted: scan, live: live) { _ in now - 4001 }
+        #expect(other.expired == [previous] && other.busy.isEmpty)
+        for state in try [read("idle"), read("waiting"), read("shell"),
+                          read("busy", #","parkedJobId":"worker""#), read("busy", #","waitingFor":"input needed""#)] {
+            #expect(state[42]?.isBusy == false)
+        }
+        let waiting = try read("waiting")
+        let earlier = HookSession(id: "a", pid: 42, updated: now - 1210)
+        let paused = HookSessions.classify([earlier], now: now, scanStarted: scan, live: waiting) { _ in now - 4001 }
+        #expect(paused.busy.isEmpty && paused.expired.isEmpty)
+        let fresh = HookSessions.classify([earlier], now: now - 1200, scanStarted: now - 1201, live: waiting) { _ in now - 4001 }
+        #expect(fresh.busy.isEmpty && fresh.expired.isEmpty)
+        let resumed = HookSessions.classify([marker], now: now - 1199, scanStarted: now - 1200, live: waiting) { _ in now - 4001 }
+        #expect(resumed.busy == [marker])
+        #expect(try read("unknown").isEmpty)
+    }
+
+    @Test func staleStatusCannotBeRenewedByHousekeepingOrPidReuse() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("42.json")
+        let json = #"{"pid":42,"sessionId":"a","startedAt":90000000,"status":"busy","statusUpdatedAt":93000000,"updatedAt":100000000}"#
+        try Data(json.utf8).write(to: file)
+        func state(_ time: Date, started: Date = Date(timeIntervalSince1970: 89000)) -> ClaudeSessionState? {
+            ClaudeSessionState.read(in: dir, pids: [42], starts: [42: started], now: time)[42]
+        }
+        #expect(state(now) == nil)
+        let recent = now - 6800
+        #expect(state(recent)?.isBusy == true)
+        #expect(state(recent, started: now - 9000) == nil)
+        #expect(state(now - 7500) == nil)
+        #expect(ClaudeSessionState.read(in: dir, pids: [42], starts: [:], now: recent).isEmpty)
+        for invalid in [String(json.dropLast()), json.replacingOccurrences(of: #""pid":42"#, with: #""pid":43"#)] {
+            try Data(invalid.utf8).write(to: file)
+            #expect(state(recent) == nil)
+        }
+        try Data(json.utf8).write(to: file)
+        let linked = dir.appendingPathComponent("other")
+        try fm.moveItem(at: file, to: linked)
+        try fm.createSymbolicLink(at: file, withDestinationURL: linked)
+        #expect(state(recent) == nil)
+    }
+
     @Test func freshAndAliveIsBusy() {
         let s = HookSession(id: "a", pid: 42, updated: now - 60)
         let r = HookSessions.classify([s], now: now, scanStarted: scan) { $0 == 42 ? now - 3600 : nil }

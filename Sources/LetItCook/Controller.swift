@@ -374,7 +374,13 @@ final class Controller {
     private func tick(interactive: Bool) async {
         let version = revision
         var pendingScan: (AgentMonitor, Detection)?
-        if mode == .auto, detection.time.map({ abs($0.timeIntervalSinceNow) >= 2 }) ?? true {
+        // Opening the menu repeatedly mustn't reset CPU sampling during grace.
+        // Bypass the cache when the countdown can expire within that window.
+        let scanInterval: TimeInterval = 2
+        let deadline = session.lastActivity?.addingTimeInterval(TimeInterval(idleGraceMinutes * 60))
+        let confirmingIdle = ownsSetting && detection.activity.activeCount == 0 &&
+            (deadline?.timeIntervalSinceNow ?? 0) <= scanInterval
+        if mode == .auto, confirmingIdle || (detection.time.map({ abs($0.timeIntervalSinceNow) >= scanInterval }) ?? true) {
             let names = AgentMatcher.parseList(agentNamesText)
             pendingScan = await scan(monitor, names)
             guard version == revision, !quitting else { return }

@@ -62,6 +62,38 @@ import Testing
         #expect(detector.evaluate(report(cpu: 0), evidence: e).activeCount == 0)
     }
 
+    @Test func quietClaudeWorksWithoutHooksAndIdleBeatsCPU() {
+        var detector = Activity()
+        var e = Activity.Evidence()
+        e.claudeSessions[10] = ClaudeSessionState(id: "a", isBusy: true, updated: now - 900)
+        #expect(detector.evaluate(report(cpu: 0), evidence: e).signals == [10: .claudeSession])
+        e.claudeSessions[10] = ClaudeSessionState(id: "a", isBusy: false, updated: now)
+        for _ in 0..<3 {
+            #expect(detector.evaluate(report(cpu: 2, tool: 1), evidence: e).signals.isEmpty)
+        }
+        e.claudeSessions = [:]
+        #expect(detector.evaluate(report(), evidence: e).signals.isEmpty)
+        #expect(detector.evaluate(report(), evidence: e).signals == [10: .cpu])
+    }
+
+    @Test func nestedClaudeStatusNeedsItsOwnPIDAndCannotOverrideStop() {
+        var detector = Activity()
+        var e = Activity.Evidence()
+        let nested = report("codex", cpu: 0, nested: "claude")
+        let busy = ClaudeSessionState(id: "a", isBusy: true, updated: now)
+        e.claudeSessions = [10: busy, 20: busy]
+        #expect(detector.evaluate(nested, evidence: e).signals.isEmpty)
+        e.claudeSessions = [11: busy]
+        let active = detector.evaluate(nested, evidence: e)
+        #expect(active.signals == [10: .claudeSession])
+        #expect(active.signalNames == [10: "claude"])
+        e.claudeHooksEnabled = true
+        e.hookBusy = [.init(id: "a", pid: 11, updated: now)]
+        #expect(detector.evaluate(nested, evidence: e).signals == [10: .claudeHook])
+        e.hookBusy = []
+        #expect(detector.evaluate(nested, evidence: e).signals.isEmpty)
+    }
+
     @Test func serverNeedsMoreThanIndexing() {
         var detector = Activity()
         let server = report("antigravity", service: true)

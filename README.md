@@ -16,7 +16,9 @@ Wait for **Staying awake** before closing the lid. Keep your Mac ventilated.
 
 Administrator approval adds a per-user sudoers rule for toggling sleep and requesting immediate sleep. Before uninstalling, remove it in **Settings → General → Sleep Control** and disable any Claude hooks in **Auto Mode**. To recover if sleep stays disabled, run `sudo pmset -a disablesleep 0`.
 
-Detection runs locally. It checks process arguments, Codex turn events and the latest step status in open Antigravity and `agy` databases. Other tools use sustained CPU activity. Optional Claude Code hooks back up and edit `~/.claude/settings.json`.
+Auto checks process arguments and session status locally. After ten quiet minutes, a Codex turn can stay active if the desktop app still lists the same unfinished turn or Codex still owns a matching command. For silent jobs with no verifiable signal, use **On** with a timer.
+
+Auto also checks Claude Code session status, the current step in Antigravity and `agy`, and sustained CPU activity for other tools. Optional Claude Code hooks back up and edit `~/.claude/settings.json`.
 
 ## Build
 

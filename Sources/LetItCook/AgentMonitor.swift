@@ -20,6 +20,7 @@ struct AgentMonitor: Sendable {
         }.value
     }
 
+    private var scanner = ProcessScanner()
     private var tracker = ActivityTracker()
     private var codex = CodexTurns()
     private var steps = AntigravitySteps()
@@ -31,30 +32,44 @@ struct AgentMonitor: Sendable {
             self = AgentMonitor()
             return Detection(time: start)
         }
-        let samples = ProcessScanner.snapshot()
-        let report = tracker.update(samples: samples, matcher: AgentMatcher(names: names), now: start)
+        let matcher = AgentMatcher(names: names)
+        let samples = scanner.snapshot(matcher: matcher)
+        let report = tracker.update(samples: samples, matcher: matcher, now: start)
         var evidence = Activity.Evidence()
         evidence.codexWorking = codex.workingPIDs(report.pids(named: "codex"), now: Date())
         evidence.workingConversations = steps.workingPIDs(in: report, now: start)
 
-        if names.contains("claude"), (!cleanup || !report.pids(named: "claude").isEmpty), ClaudeIntegration.isEnabled() {
-            evidence.claudeHooksEnabled = true
-            let markers = ClaudeIntegration.readSessions(cleanup: cleanup)
-            if !samples.isEmpty, !markers.isEmpty {
-                let starts = Dictionary(samples.compactMap { sample in
-                    sample.startTime.map { (sample.pid, $0) }
-                }, uniquingKeysWith: { first, _ in first })
-                let sessions = HookSessions.classify(markers, now: Date(), scanStarted: start) { pid in
-                    starts[pid] ?? ((kill(pid, 0) == 0 || errno == EPERM) ? .distantPast : nil)
-                }
-                if cleanup { ClaudeIntegration.delete(sessions.stale) }
-                evidence.hookBusy = sessions.busy
-                evidence.hookExpired = sessions.expired
-            }
+        if matcher.names.contains("claude") {
+            Self.checkClaude(report.pids(named: "claude"), samples: samples, start: start,
+                             cleanup: cleanup, evidence: &evidence)
         }
 
         return Detection(report: report, activity: activity.evaluate(report, evidence: evidence),
                          processCount: samples.count, hooksEnabled: evidence.claudeHooksEnabled, time: start)
+    }
+
+    private static func checkClaude(_ pids: Set<Int32>, samples: [ProcSample], start: Date,
+                                    cleanup: Bool, evidence: inout Activity.Evidence) {
+        // Only --scan needs to report hook installation when Claude isn't running.
+        guard !pids.isEmpty || !cleanup else { return }
+        evidence.claudeHooksEnabled = ClaudeIntegration.isEnabled()
+        guard !pids.isEmpty else { return }
+        let markers = evidence.claudeHooksEnabled ? ClaudeIntegration.readSessions(cleanup: cleanup) : []
+        if evidence.claudeHooksEnabled && markers.isEmpty { return }
+        let relevant = pids.union(markers.map(\.pid))
+        var starts: [Int32: Date] = [:]
+        for sample in samples where relevant.contains(sample.pid) { starts[sample.pid] = sample.startTime }
+        let live = ClaudeIntegration.liveSessions(pids: pids, starts: starts, now: Date())
+        if !evidence.claudeHooksEnabled {
+            evidence.claudeSessions = live
+            return
+        }
+        let sessions = HookSessions.classify(markers, now: Date(), scanStarted: start, live: live) { pid in
+            starts[pid] ?? ((kill(pid, 0) == 0 || errno == EPERM) ? .distantPast : nil)
+        }
+        if cleanup { ClaudeIntegration.delete(sessions.stale) }
+        evidence.hookBusy = sessions.busy
+        evidence.hookExpired = sessions.expired
     }
 
     @MainActor

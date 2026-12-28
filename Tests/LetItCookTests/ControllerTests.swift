@@ -721,6 +721,31 @@ private final class FakePower {
         }
     }
 
+    @Test(arguments: [true, false])
+    func shorteningGraceRechecksARecentIdleScan(resumed: Bool) async {
+        let system = FakePower()
+        system.signals = [22: .codexTurn]
+        await system.run { controller, _ in
+            controller.setMode(.auto)
+            await controller.waitForUpdates()
+            system.signals = [:]
+            system.sampleAge = 0
+            controller.requestTick()
+            await controller.waitForUpdates()
+            #expect(controller.status.style == .grace)
+            controller.requestTick()
+            await controller.waitForUpdates()
+            #expect(system.scans == 2)
+            system.closed = true
+            if resumed { system.signals = [22: .codexTurn] }
+            controller.idleGraceMinutes = 0
+            await controller.waitForUpdates()
+            #expect(system.scans == 3)
+            #expect(system.writes == (resumed ? [true] : [true, false]))
+            #expect(system.slept == (resumed ? 0 : 1))
+        }
+    }
+
     @Test func zeroGraceRestoresOnFirstIdleSample() async {
         let system = FakePower()
         await system.run { controller, _ in

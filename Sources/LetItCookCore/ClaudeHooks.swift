@@ -165,17 +165,77 @@ public struct HookSession: Equatable, Sendable {
     }
 }
 
+/// Claude Code's per-process status can corroborate a quiet turn independently
+/// of tool hooks. Read only the metadata for already matched, live Claude PIDs.
+public struct ClaudeSessionState: Equatable, Sendable {
+    public let id: String
+    public let isBusy: Bool
+    public let updated: Date
+
+    private struct Probe: Decodable {
+        enum Status: String, Decodable { case busy, idle, waiting, shell }
+        let pid: Int32
+        let sessionId: String
+        let startedAt: Int64
+        let status: Status
+        let statusUpdatedAt: Int64
+        let updatedAt: Int64?
+        let parkedJobId: String?
+        let waitingFor: String?
+    }
+
+    public static func read(in directory: URL, pids: Set<Int32>, starts: [Int32: Date],
+                            now: Date) -> [Int32: ClaudeSessionState] {
+        guard !pids.isEmpty else { return [:] }
+        let dir = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dir >= 0 else { return [:] }
+        defer { close(dir) }
+        var result: [Int32: ClaudeSessionState] = [:]
+        for pid in pids where pid > 1 {
+            guard let start = starts[pid] else { continue }
+            result[pid] = read(pid: pid, started: start, now: now, directory: dir)
+        }
+        return result
+    }
+
+    private static func read(pid: Int32, started: Date, now: Date, directory: Int32) -> Self? {
+        let fd = openat(directory, "\(pid).json", O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_nlink == 1,
+              info.st_mode & S_IFMT == S_IFREG, (1...65536).contains(info.st_size) else { return nil }
+        var data = Data(count: Int(info.st_size))
+        guard data.withUnsafeMutableBytes({ Darwin.read(fd, $0.baseAddress, $0.count) }) == info.st_size,
+              let probe = try? JSONDecoder().decode(Probe.self, from: data),
+              probe.pid == pid, HookSessions.isValidID(probe.sessionId) else { return nil }
+
+        // A parked foreground session can keep a stale busy flag indefinitely.
+        // The worker has its own PID. A waiting prompt is also never active.
+        let busy = probe.status == .busy && probe.parkedJobId == nil && probe.waitingFor == nil
+        let changed = probe.status == .busy && !busy ? (probe.updatedAt ?? probe.statusUpdatedAt) : probe.statusUpdatedAt
+        let updated = Date(timeIntervalSince1970: Double(changed) / 1000)
+        // A status timestamp has millisecond precision. Reject a recycled PID,
+        // and never extend a busy status from an unrelated metadata rewrite.
+        guard Date(timeIntervalSince1970: Double(probe.startedAt) / 1000) >= started - 0.001,
+              probe.startedAt <= probe.statusUpdatedAt, probe.statusUpdatedAt <= changed,
+              updated <= now + 5, !busy || now.timeIntervalSince(updated) < HookSessions.maxToolAge else { return nil }
+        return Self(id: probe.sessionId, isBusy: busy, updated: updated)
+    }
+}
+
 public enum HookSessions {
     /// An interrupted turn may have no Stop event. Each tool refreshes this lease,
     /// and the normal Auto grace period still applies after it expires.
     public static let maxAge: TimeInterval = 5 * 60
-    // A build can outlast the ordinary lease. Keep its marker only as corroboration
-    // for a sustained tool process. A Stop or permission prompt removes it immediately.
+    // A long turn can outlast the ordinary lease. Require a live session
+    // status or sustained tool activity. Stop and permission hooks delete the marker.
     static let maxToolAge: TimeInterval = 60 * 60
 
     // A marker newer than the process snapshot has to wait for the next scan.
     public static func classify(
-        _ sessions: [HookSession], now: Date, scanStarted: Date, processStart: (Int32) -> Date?
+        _ sessions: [HookSession], now: Date, scanStarted: Date,
+        live: [Int32: ClaudeSessionState] = [:], processStart: (Int32) -> Date?
     ) -> (busy: [HookSession], expired: [HookSession], stale: [HookSession]) {
         var busy: [HookSession] = [], expired: [HookSession] = [], stale: [HookSession] = []
         for s in sessions {
@@ -185,7 +245,11 @@ public enum HookSessions {
                 continue
             }
             if let start = processStart(s.pid), start <= s.updated {
-                if age < maxAge {
+                let state = live[s.pid].flatMap { $0.id == s.id ? $0 : nil }
+                if let state, !state.isBusy, state.updated + 0.001 >= s.updated {
+                    continue // A newer idle or permission state overrides even a fresh hook.
+                }
+                if age < maxAge || state?.isBusy == true {
                     busy.append(s)
                 } else {
                     expired.append(s)

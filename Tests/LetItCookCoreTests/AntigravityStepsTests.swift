@@ -98,6 +98,164 @@ import Testing
         #expect(!waiting)
     }
 
+    @Test func growingStepKeepsWorkingWithoutNewRows() throws {
+        let session = try Session()
+        try session.execute("ALTER TABLE steps ADD COLUMN step_payload BLOB")
+        try session.execute("INSERT INTO steps VALUES (0, 8, zeroblob(20))")
+        var reader = AntigravitySteps(base: session.base)
+        let start = Date()
+        func scan(_ offset: Double) -> Bool {
+            let now = start + offset
+            let files = session.files.map { OpenFile(id: $0.id, path: $0.path, size: $0.size, modified: now) }
+            return reader.isWorking(files: files, name: "agy", started: start - 1, now: now)
+        }
+        #expect(scan(0))
+        // The payload exceeds the reader's SQLite length limit. Only its
+        // byte count is needed, even for a very large tool result.
+        try session.execute("UPDATE steps SET step_payload = zeroblob(2000000)")
+        #expect(scan(500))
+        #expect(scan(1000))
+        try session.execute("UPDATE steps SET step_payload = zeroblob(5)")
+        #expect(!scan(1200))
+        try session.execute("UPDATE steps SET step_payload = zeroblob(2000000)")
+        #expect(!scan(1204))
+        try session.execute("UPDATE steps SET step_payload = zeroblob(2000001)")
+        #expect(scan(1210))
+        try session.execute("UPDATE steps SET status = 9, step_payload = zeroblob(2000002)")
+        #expect(!scan(1214))
+    }
+
+    @Test func sustainedToolCanOnlyContinueALiveStep() throws {
+        let session = try Session()
+        try session.execute("INSERT INTO steps VALUES (0, 2)")
+        let start = Date()
+        let expiry = start + AntigravitySteps.maxSilence
+        var reader = AntigravitySteps(base: session.base)
+        func scan(_ time: Date, tool: Bool = true) -> Bool {
+            reader.isWorking(files: session.files, name: "agy", started: start - 1, now: time, busyTool: tool)
+        }
+        #expect(scan(expiry - 2))
+        for offset in stride(from: 2.0, through: 900, by: 4) {
+            #expect(scan(expiry + offset))
+        }
+        #expect(!scan(expiry + 902, tool: false))
+        #expect(!scan(expiry + 906))
+        #expect(!scan(expiry + 910))
+        reader = AntigravitySteps(base: session.base)
+        #expect(!scan(expiry + 914))
+        #expect(!scan(expiry + 918))
+    }
+
+    @Test func ambiguousToolsAndBlockingPromptsCannotExtendWork() throws {
+        let session = try Session()
+        try session.execute("INSERT INTO steps VALUES (0, 2)")
+        let start = Date()
+        let expiry = start + AntigravitySteps.maxSilence
+        var reader = AntigravitySteps(base: session.base)
+        let path = session.file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".db").path
+        let extra = OpenFile(id: .init(pid: getpid(), device: 0, inode: 0), path: path, size: 8192, modified: start)
+        func scan(_ time: Date, multiple: Bool = false) -> Bool {
+            reader.isWorking(files: session.files + (multiple ? [extra] : []), name: "agy",
+                             started: start - 1, now: time, busyTool: true)
+        }
+        #expect(scan(expiry - 2))
+        #expect(!scan(expiry + 2, multiple: true))
+        reader = AntigravitySteps(base: session.base)
+        #expect(scan(expiry - 2))
+        #expect(!scan(expiry + 30))
+        reader = AntigravitySteps(base: session.base)
+        #expect(scan(expiry - 2))
+        #expect(scan(expiry + 2))
+        try session.execute("UPDATE steps SET status = 9")
+        #expect(!scan(expiry + 6))
+    }
+
+    @Test func onlyTheWritersOwnToolCanCarryItsSilentStep() throws {
+        let session = try Session()
+        try session.execute("INSERT INTO steps VALUES (0, 8)")
+        let pid = getpid()
+        var bsd = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        try #require(proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size) == size)
+        let start = Date(timeIntervalSince1970: Double(bsd.pbi_start_tvsec) + Double(bsd.pbi_start_tvusec) / 1e6)
+        let expiry = Date() + AntigravitySteps.maxSilence
+        func carried(root: Int32, members: [Int32: String], tool: Double = 0.6, baseline: Bool = true) -> Bool {
+            let agent = AgentActivity(pid: root, name: members[root]!, start: start, members: members,
+                                      cpuFraction: 1.0, toolFraction: tool, isBusy: true)
+            let report = AgentReport(agents: [agent], hasBaseline: baseline)
+            var reader = AntigravitySteps(base: session.base)
+            let live = reader.workingPIDs(in: report, now: expiry - 2)
+            #expect(live == [pid])
+            return reader.workingPIDs(in: report, now: expiry + 2).contains(pid)
+        }
+        #expect(carried(root: pid, members: [pid: "agy"]))
+        #expect(!carried(root: pid, members: [pid: "agy"], tool: 0))
+        #expect(!carried(root: pid, members: [pid: "agy"], baseline: false))
+        #expect(!carried(root: pid, members: [pid: "agy", -1: "codex"]))
+        #expect(!carried(root: -1, members: [pid: "agy", -1: "codex"]))
+    }
+
+    @Test(arguments: [false, true])
+    func unchangedFilesAvoidRepeatedQueriesAndChangesTakeEffectImmediately(hasPriorStep: Bool) throws {
+        let session = try Session()
+        if hasPriorStep { try session.execute("INSERT INTO steps VALUES (0, 3)") }
+        var reader = AntigravitySteps(base: session.base)
+        let start = Date()
+        var queries = 0
+        func scan(_ offset: TimeInterval) -> Bool {
+            reader.isWorking(files: session.files, name: "agy", started: .distantPast, now: start + offset) {
+                queries += 1
+                return AntigravitySteps.readStep(in: $0)
+            }
+        }
+        for offset in stride(from: 0.0, through: 28.0, by: 4) { #expect(!scan(offset)) }
+        #expect(queries == 1)
+        #expect(!scan(32))
+        #expect(queries == 2)
+        try session.execute("INSERT INTO steps VALUES (1, 8)")
+        #expect(scan(36))
+        #expect(scan(40))
+        #expect(queries == 3)
+        try session.execute("UPDATE steps SET status = 3 WHERE idx = 1")
+        #expect(!scan(44))
+        #expect(queries == 4)
+    }
+
+    @Test func cachedWorkStillRequiresAllLiveFilesAndSuccessfulRefresh() throws {
+        let session = try Session()
+        try session.execute("INSERT INTO steps VALUES (0, 8)")
+        var reader = AntigravitySteps(base: session.base)
+        let now = Date()
+        let files = session.files
+        func scan(_ files: [OpenFile], _ offset: TimeInterval) -> Bool {
+            reader.isWorking(files: files, name: "agy", started: .distantPast, now: now + offset)
+        }
+        #expect(scan(files, 0))
+        for index in files.indices {
+            var partial = files
+            partial.remove(at: index)
+            #expect(!scan(partial, 4))
+        }
+        let failed = reader.isWorking(files: files, name: "agy", started: .distantPast, now: now + 31, query: { _ in nil })
+        #expect(!failed)
+        #expect(scan(files, 32))
+        try session.close()
+        #expect(!scan(files, 33))
+    }
+
+    @Test func unrelatedJournalsCannotCrowdOutAConversation() throws {
+        let session = try Session()
+        try session.execute("INSERT INTO steps VALUES (0, 8)")
+        let now = Date()
+        let extra = (0..<10).map {
+            OpenFile(id: .init(pid: getpid(), device: 0, inode: UInt64($0)),
+                     path: "/unrelated/\($0).db-wal", size: 1024, modified: now + 1)
+        }
+        var reader = AntigravitySteps(base: session.base)
+        let working = reader.isWorking(files: session.files + extra, name: "agy", started: .distantPast, now: now)
+        #expect(working)
+    }
+
     @Test func uncommittedChangesDoNotCount() throws {
         let session = try Session()
         try session.execute("BEGIN IMMEDIATE; INSERT INTO steps VALUES (0, 2)")

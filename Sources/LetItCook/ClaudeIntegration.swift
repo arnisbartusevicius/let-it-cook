@@ -32,6 +32,11 @@ struct ClaudeIntegration: Sendable {
         current.sessions(cleanup: cleanup)
     }
 
+    static func liveSessions(pids: Set<Int32>, starts: [Int32: Date], now: Date) -> [Int32: ClaudeSessionState] {
+        let sessions = current.settingsURL.deletingLastPathComponent().appendingPathComponent("sessions")
+        return ClaudeSessionState.read(in: sessions, pids: pids, starts: starts, now: now)
+    }
+
     func sessions(cleanup: Bool = false) -> [HookSession] {
         // A previous install may have left a busy marker even though its agent went idle.
         var info = stat()

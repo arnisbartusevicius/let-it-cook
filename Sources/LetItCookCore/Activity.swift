@@ -5,6 +5,7 @@ public struct Activity: Sendable {
     public enum Signal: String, Equatable, Sendable {
         case codexTurn = "Active turn"
         case claudeHook = "Claude hook"
+        case claudeSession = "Claude session"
         case conversation = "Active step"
         case tool = "Running a tool"
         case cpu = "Sustained CPU"
@@ -24,6 +25,7 @@ public struct Activity: Sendable {
     public struct Evidence: Sendable {
         public var codexWorking: Set<Int32> = []
         public var claudeHooksEnabled = false
+        public var claudeSessions: [Int32: ClaudeSessionState] = [:]
         public var hookBusy: [HookSession] = []
         public var hookExpired: [HookSession] = []
         public var workingConversations: Set<Int32> = []
@@ -59,6 +61,13 @@ public struct Activity: Sendable {
                 if agent.name != "claude" { signalNames[pid] = "claude" }
                 continue
             }
+            if !evidence.claudeHooksEnabled, evidence.claudeSessions.contains(where: {
+                $0.value.isBusy && members[$0.key] == "claude"
+            }) {
+                signals[pid] = .claudeSession
+                if agent.name != "claude" { signalNames[pid] = "claude" }
+                continue
+            }
             if let member = evidence.workingConversations.filter({
                 members[$0] == "agy" || members[$0] == "antigravity"
             }).min(), let name = members[member] {
@@ -70,6 +79,7 @@ public struct Activity: Sendable {
             // Never infer a turn from startup CPU, indexing or a leftover subprocess
             // when the agent has its own explicit run state.
             if AgentMatcher.sessionAgents.contains(agent.name) { continue }
+            if agent.name == "claude", evidence.claudeSessions[pid]?.isBusy == false { continue }
             let hooked = agent.name == "claude" && evidence.claudeHooksEnabled
             if hooked && !expired.contains(where: { members[$0] == "claude" }) {
                 continue // A stop or permission prompt removed the marker.
