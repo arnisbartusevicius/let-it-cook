@@ -37,6 +37,9 @@ final class Controller {
     private(set) var sleepDisabled: Bool?
     private(set) var decision = Decision(keepAwake: false, reason: .off)
     private(set) var detection = Detection()
+    // Display only. A new Auto session always needs fresh evidence to change sleep.
+    private(set) var menuAgents: [WorkingAgent] = []
+    @ObservationIgnored private var agentsUpdatedAt: ContinuousClock.Instant?
     private(set) var battery: BatteryState?
     private(set) var passwordlessReady = false
     private(set) var loginItemStatus: SMAppService.Status = .notRegistered
@@ -200,9 +203,14 @@ final class Controller {
         requestTick()
     }
 
-    private func resetDetection() {
+    private func resetDetection(keepingRecentAgents: Bool = false) {
         revision += 1
         if mode == .auto { modePending = true }
+        let recent = agentsUpdatedAt.map { $0.duration(to: .now) <= .seconds(30) } ?? false
+        if !keepingRecentAgents || !recent {
+            menuAgents = []
+            agentsUpdatedAt = nil
+        }
         monitor = AgentMonitor()
         session = AutoSession()
         detection = Detection()
@@ -244,7 +252,7 @@ final class Controller {
     private func commitMode(_ newMode: Mode, duration: TimeInterval? = nil) {
         pendingRestore = nil
         modePending = true
-        if mode != newMode { resetDetection() } else { revision += 1 }
+        if mode != newMode { resetDetection(keepingRecentAgents: true) } else { revision += 1 }
         mode = newMode
         onDuration = newMode == .on ? duration : nil
         let now = Date()
@@ -378,6 +386,9 @@ final class Controller {
         if let (next, result) = pendingScan {
             monitor = next
             detection = result
+            let agents = result.processCount > 0 ? WorkingAgent.groups(in: result) : []
+            if menuAgents != agents { menuAgents = agents }
+            agentsUpdatedAt = agents.isEmpty ? nil : .now
             session.record(result.activity, at: result.time ?? Date(), grace: TimeInterval(idleGraceMinutes * 60))
         }
         sleepDisabled = verified

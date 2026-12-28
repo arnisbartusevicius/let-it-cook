@@ -12,13 +12,31 @@ version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "build/
 name="let-it-cook-$version-macos-universal.dmg"
 
 mkdir -p dist
-staging=$(mktemp -d dist/.image.XXXXXXXX)
-trap 'rm -rf "$staging"' EXIT
+staging=$(mktemp -d "$PWD/dist/.image.XXXXXXXX")
+mounted=false
+cleanup() {
+    if $mounted; then hdiutil detach -quiet "$staging/mount" || return 1; fi
+    rm -rf "$staging"
+}
+trap cleanup EXIT
 mkdir "$staging/volume"
 ditto --noextattr --noqtn "build/$app" "$staging/volume/$app"
 ln -s /Applications "$staging/volume/Applications"
+if xcrun --find SetFile >/dev/null 2>&1; then
+    cp "build/$app/Contents/Resources/AppIcon.icns" "$staging/volume/.VolumeIcon.icns"
+fi
 hdiutil create -quiet -volname "Let It Cook" -srcfolder "$staging/volume" \
-    -fs HFS+ -format UDZO "$staging/$name"
+    -fs HFS+ -format UDRW "$staging/writable.dmg"
+if [[ -f "$staging/volume/.VolumeIcon.icns" ]]; then
+    # The volume root does not inherit the source folder's custom icon flag.
+    mkdir "$staging/mount"
+    hdiutil attach -quiet -nobrowse -mountpoint "$staging/mount" "$staging/writable.dmg"
+    mounted=true
+    xcrun SetFile -a C "$staging/mount"
+    hdiutil detach -quiet "$staging/mount"
+    mounted=false
+fi
+hdiutil convert -quiet "$staging/writable.dmg" -format UDZO -o "$staging/$name"
 if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
     codesign --timestamp --sign "$SIGNING_IDENTITY" "$staging/$name"
 fi

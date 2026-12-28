@@ -7,9 +7,7 @@ struct ModePicker: View {
 
     @Environment(\.layoutDirection) private var direction
     @Environment(\.isEnabled) private var enabled
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @GestureState private var drag: DragGesture.Value?
     @FocusState private var focus: Mode?
@@ -39,7 +37,7 @@ struct ModePicker: View {
                 }
             }
             .background(alignment: .leading) {
-                thumb
+                GlassSelection(shape: Capsule(style: .circular), interactive: true)
                     .padding(Self.inset)
                     .frame(width: width)
                     .offset(x: offset)
@@ -66,29 +64,6 @@ struct ModePicker: View {
             if next != selection { select(next) }
             return .handled
         }
-    }
-
-    @ViewBuilder private var thumb: some View {
-        let shape = Capsule(style: .circular)
-        #if compiler(>=6.2)
-        if #available(macOS 26, *), !reduceTransparency {
-            // One continuous piece of glass travels under the three fixed labels.
-            shape.fill(.white.opacity(scheme == .dark ? 0.10 : 0.28))
-                .glassEffect(.regular.interactive(enabled && !reduceMotion), in: shape)
-                .overlay(shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.65 : 0)))
-        } else {
-            opaqueThumb
-        }
-        #else
-        opaqueThumb
-        #endif
-    }
-
-    private var opaqueThumb: some View {
-        let shape = Capsule(style: .circular)
-        return shape.fill(scheme == .dark ? Color(white: 0.35) : .white)
-            .overlay(shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.65 : 0.1)))
-            .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
     }
 
     private func position(width: CGFloat, preview: Mode?) -> CGFloat {
@@ -134,14 +109,14 @@ private struct ModeButtonStyle: ButtonStyle {
         let pressed = configuration.isPressed
         let accent = mode == .off && scheme == .dark ? Color(red: 0.73, green: 0.72, blue: 1) : mode.tint
         HStack(spacing: 6) {
-            Image(systemName: mode.symbol)
+            mode.symbol
                 .font(.system(size: 15, weight: .medium))
                 .frame(width: 17)
-                .foregroundStyle(active ? accent : Color.primary.opacity(hovered ? 1 : 0.72))
+                .foregroundStyle(active ? accent : Color.primary.opacity(0.72))
                 .accessibilityHidden(true)
             configuration.label
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(active || hovered ? .primary : .secondary)
+                .foregroundStyle(active ? .primary : .secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .trailing) {
@@ -150,11 +125,10 @@ private struct ModeButtonStyle: ButtonStyle {
                     .padding(.trailing, 6).accessibilityHidden(true)
             }
         }
-        .background(.primary.opacity(hovered && !active ? 0.055 : 0), in: Capsule(style: .circular))
+        .background(.primary.opacity(pressed ? 0.11 : hovered && !active ? 0.055 : 0),
+                    in: Capsule(style: .circular))
         .padding(ModePicker.inset)
         .contentShape(Rectangle())
-        .scaleEffect(pressed && !reduceMotion ? 0.96 : 1)
-        .opacity(pressed && reduceMotion ? 0.72 : 1)
         .onHover { hovered = $0 }
         .onDisappear { hovered = false }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
@@ -166,8 +140,12 @@ extension Mode {
     var title: String {
         switch self { case .off: "Off"; case .auto: "Auto"; case .on: "On" }
     }
-    var symbol: String {
-        switch self { case .off: "moon.fill"; case .auto: "sparkles"; case .on: "flame.fill" }
+    @MainActor var symbol: Image {
+        switch self {
+        case .off: Image(systemName: "moon.fill")
+        case .auto: Image(systemName: "sparkles")
+        case .on: Image(nsImage: MenuFlame.filled).renderingMode(.template)
+        }
     }
     var tint: Color {
         switch self {

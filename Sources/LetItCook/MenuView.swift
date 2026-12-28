@@ -1,29 +1,10 @@
 import LetItCookCore
 import SwiftUI
 
-// Replace outgoing text immediately. Crossfading two sets of controls
-// leaves overlapping labels when a power check finishes mid-transition.
-private struct Arrival: ViewModifier {
-    let entering: Bool
-
-    func body(content: Content) -> some View {
-        content.opacity(entering ? 0.55 : 1).offset(y: entering ? 3 : 0)
-    }
-}
-
-extension AnyTransition {
-    static var exchange: AnyTransition {
-        .asymmetric(
-            insertion: .modifier(active: Arrival(entering: true), identity: Arrival(entering: false)),
-            removal: .identity
-        )
-    }
-}
-
 struct MenuView: View {
     let controller: Controller
     let openSettings: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     static let size = CGSize(width: 332, height: 205 + ModePicker.height)
 
@@ -31,25 +12,7 @@ struct MenuView: View {
         case working, restore, setup, error, shortcuts, duration, monitoring, activity, grace
     }
 
-    enum DurationChoice: Hashable {
-        case indefinite, timed(TimeInterval), custom
-
-        static let presets: [(label: String, choice: Self)] = [
-            ("Until turned off", .indefinite), ("15 minutes", .timed(900)), ("30 minutes", .timed(1800)),
-            ("1 hour", .timed(3600)), ("2 hours", .timed(7200)), ("4 hours", .timed(14400)), ("8 hours", .timed(28800))
-        ]
-
-        init(until: Date?, duration: TimeInterval?) {
-            guard until != nil else { self = .indefinite; return }
-            if let duration, Self.presets.contains(where: { $0.choice == .timed(duration) }) {
-                self = .timed(duration)
-            } else {
-                self = .custom
-            }
-        }
-    }
-
-    private var fade: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
+    static let timerMinutes = [15, 30, 60, 120, 240, 480]
 
     var body: some View {
         let row = detailRow(controller.status)
@@ -57,24 +20,32 @@ struct MenuView: View {
             SleepHeader(controller: controller)
             ModePicker(selection: controller.mode) { controller.setMode($0) }
                 .disabled(controller.working)
-            ZStack {
-                detail(row)
-                    .id(row)
-                    .transition(reduceMotion ? .identity : .exchange)
-            }
-            .font(.callout)
-            .frame(maxWidth: .infinity)
-            .frame(height: 48)
-            .padding(.horizontal, 3)
-            .animation(fade, value: row)
-            Divider()
+            detail(row)
+                .font(.callout)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .padding(.horizontal, 3)
+                .transaction { $0.animation = nil }
+            Divider().overlay(.white.opacity(0.08))
             footer.padding(.horizontal, -7)
                 .frame(maxHeight: .infinity)
                 .padding(.bottom, 4)
         }
         .padding(.horizontal, 13)
         .frame(width: Self.size.width, height: Self.size.height)
+        .background { BlackGlass() }
+        .clipShape(Self.shape)
+        .overlay {
+            let edge: [Color] = contrast == .increased ? [.white.opacity(0.65)] :
+                [.white.opacity(0.16), .white.opacity(0.07), .white.opacity(0.25)]
+            Self.shape.strokeBorder(.linearGradient(colors: edge, startPoint: .top, endPoint: .bottom),
+                                    lineWidth: contrast == .increased ? 1 : 0.5)
+                .allowsHitTesting(false)
+        }
+        .environment(\.colorScheme, .dark)
     }
+
+    private static let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
 
     private func detailRow(_ status: Status) -> Row {
         if controller.working { return .working }
@@ -87,7 +58,7 @@ struct MenuView: View {
         case .auto:
             switch status.style {
             case .grace: return .grace
-            case .awake: return .activity
+            case .awake, .checking: return controller.menuAgents.isEmpty ? .monitoring : .activity
             default: return .monitoring
             }
         }
@@ -95,12 +66,10 @@ struct MenuView: View {
 
     @ViewBuilder private func detail(_ row: Row) -> some View {
         switch row {
-        case .shortcuts: shortcuts
-        case .duration: duration
+        case .shortcuts: timerOptions(manual: false)
+        case .duration: timerOptions(manual: true)
         case .monitoring: monitoring
-        case .activity:
-            let agents = WorkingAgent.groups(in: controller.detection)
-            if agents.isEmpty { monitoring } else { activity(agents) }
+        case .activity: activity(controller.menuAgents)
         case .grace:
             if case .agentsGrace(let until) = controller.decision.reason { delay(until) }
         case .working:
@@ -140,64 +109,46 @@ struct MenuView: View {
             .lineLimit(2).help(message).accessibilityLabel(message)
     }
 
-    private var shortcuts: some View {
-        HStack(spacing: 5) {
-            Text("Stay awake for").foregroundStyle(.secondary)
-            Spacer(minLength: 0)
-            ForEach([15, 30, 60, 120], id: \.self) { minutes in
+    private func timerOptions(manual: Bool) -> some View {
+        let options = Self.timerMinutes.prefix(manual ? 6 : 4)
+        return HStack(spacing: manual ? 4 : 5) {
+            if manual, let until = controller.onUntil {
+                Text(timerInterval: min(Date(), until)...until, countsDown: true)
+                    .monospacedDigit().fontWeight(.medium)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                    .accessibilityHint("Time remaining")
+                Button { controller.setMode(.on) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 27)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TimerButtonStyle())
+                .accessibilityLabel("Remove timer and stay on")
+                .help("Remove timer and stay on")
+            } else {
+                Text(manual ? "Set timer" : "Stay awake for")
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            ForEach(options, id: \.self) { minutes in
+                let seconds = TimeInterval(minutes * 60)
+                let selected = controller.onUntil != nil && controller.onDuration == seconds
                 let label = minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h"
                 let duration = Duration.seconds(minutes * 60)
-                let hint = "Stay awake for " + duration.formatted(.units(allowed: [.hours, .minutes], width: .wide))
-                Button { controller.setMode(.on, for: TimeInterval(minutes * 60)) } label: {
+                let hint = (selected ? "Restart timer for " : "Stay awake for ")
+                    + duration.formatted(.units(allowed: [.hours, .minutes], width: .wide))
+                Button { controller.setMode(.on, for: seconds) } label: {
                     Text(label).fontWeight(.medium)
-                        .frame(width: 44, height: 27)
-                        .background(.primary.opacity(0.055), in: Capsule(style: .circular))
+                        .frame(width: manual ? 34 : 44, height: 27)
+                        .background(selected ? Color.orange.opacity(0.22) : Color.primary.opacity(0.055),
+                                    in: Capsule(style: .circular))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(TimerButtonStyle())
                 .accessibilityLabel(hint)
+                .accessibilityAddTraits(selected ? .isSelected : [])
                 .help(hint)
-            }
-        }
-    }
-
-    private var duration: some View {
-        let selected = DurationChoice(until: controller.onUntil, duration: controller.onDuration)
-        return HStack(spacing: 6) {
-            Image(systemName: "timer").foregroundStyle(.secondary)
-            if let until = controller.onUntil {
-                Text(timerInterval: min(Date(), until)...until, countsDown: true)
-                    .monospacedDigit().fontWeight(.medium)
-                    .accessibilityHint("Time remaining")
-            } else {
-                Text("Duration").foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 4)
-            durationPicker(selected)
-                .labelsHidden()
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .fixedSize()
-                .accessibilityHint("Change how long your Mac stays awake")
-        }
-    }
-
-    private func durationPicker(_ selected: DurationChoice) -> some View {
-        Picker("Duration", selection: Binding(
-            get: { selected },
-            set: { choice in
-                switch choice {
-                case .indefinite: controller.setMode(.on)
-                case .timed(let seconds): controller.setMode(.on, for: seconds)
-                case .custom: break
-                }
-            }
-        )) {
-            ForEach(DurationChoice.presets, id: \.choice) { item in
-                Text(item.label).tag(item.choice)
-            }
-            if selected == .custom {
-                Text("Custom timer").tag(DurationChoice.custom).disabled(true)
             }
         }
     }
@@ -254,11 +205,14 @@ struct MenuView: View {
         VStack(spacing: 0) {
             Button(action: openSettings) {
                 HStack {
-                    if controller.settingsError != nil {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                    } else {
-                        Image(systemName: "gearshape").frame(width: 16).foregroundStyle(.secondary)
+                    Group {
+                        if controller.settingsError != nil {
+                            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        } else {
+                            Image(systemName: "gearshape").foregroundStyle(.secondary)
+                        }
                     }
+                    .frame(width: 16)
                     Text("Settings…")
                     Spacer()
                     Text("⌘,").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -306,7 +260,6 @@ private struct TimerButtonStyle: ButtonStyle {
         configuration.label
             .background(.primary.opacity(configuration.isPressed ? 0.10 : hovered ? 0.055 : 0),
                         in: Capsule(style: .circular))
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
             .onHover { hovered = $0 }

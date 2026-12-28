@@ -2,9 +2,56 @@ import LetItCookCore
 import ServiceManagement
 import SwiftUI
 
+final class SettingsWindow: NSWindow {
+    init(controller: Controller) {
+        let height = min(464, max(300, (NSScreen.main?.visibleFrame.height ?? 700) - 80))
+        let rect = NSRect(x: 0, y: 0, width: 596, height: height)
+        super.init(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                   backing: .buffered, defer: false)
+        title = "Let It Cook Settings"
+        isReleasedWhenClosed = false
+        titlebarAppearsTransparent = true
+        titleVisibility = .hidden
+        isMovableByWindowBackground = true
+        isOpaque = false
+        backgroundColor = .clear
+        appearance = NSAppearance(named: .darkAqua)
+        let host = NSHostingController(rootView: SettingsView(controller: controller))
+        host.sizingOptions = []
+        host.safeAreaRegions = []
+        contentViewController = host
+        setContentSize(rect.size)
+        center()
+    }
+
+    func present() {
+        if isVisible || isMiniaturized {
+            if isMiniaturized { deminiaturize(nil) }
+            makeKeyAndOrderFront(nil)
+            return
+        }
+
+        // Fade the title bar, shadow and content together without resizing the live view.
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        contentView?.layoutSubtreeIfNeeded()
+        animationBehavior = .none
+        alphaValue = animate ? 0 : 1
+        makeKeyAndOrderFront(nil)
+        animationBehavior = .default
+        if animate {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.24
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.08, 0.18, 1)
+                animator().alphaValue = 1
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     @Bindable var controller: Controller
     @State var pane = Pane.general
+    @Namespace private var selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum Pane: String, CaseIterable {
@@ -29,35 +76,12 @@ struct SettingsView: View {
         }
     }
 
-    static func makeWindow(controller: Controller) -> NSWindow {
-        let height = min(464, max(300, (NSScreen.main?.visibleFrame.height ?? 700) - 80))
-        let rect = NSRect(x: 0, y: 0, width: 596, height: height)
-        let window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        let host = NSHostingController(rootView: SettingsView(controller: controller))
-        host.sizingOptions = []
-        host.safeAreaRegions = []
-        window.contentViewController = host
-        window.setContentSize(rect.size)
-        return window
-    }
-
     var body: some View {
         HStack(spacing: 0) {
             sidebar.frame(width: 178)
-            Divider()
+            Divider().overlay(.white.opacity(0.06))
             VStack(spacing: 0) {
-                ZStack(alignment: .topLeading) {
-                    page(pane)
-                        .id(pane)
-                        .transition(reduceMotion ? .identity : .exchange)
-                }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: pane)
+                page(pane).id(pane)
 
                 if let error = controller.settingsError ?? controller.powerError {
                     Label(error, systemImage: "exclamationmark.triangle")
@@ -68,10 +92,10 @@ struct SettingsView: View {
                         .padding([.horizontal, .bottom], 16)
                 }
             }
-            .background(.primary.opacity(0.025))
         }
-        .background(WindowMaterial())
+        .background { BlackGlass().ignoresSafeArea() }
         .tint(Mode.auto.tint)
+        .environment(\.colorScheme, .dark)
         .disabled(controller.working)
         .onChange(of: pane) { controller.commitAgentNames() }
     }
@@ -81,7 +105,11 @@ struct SettingsView: View {
             ForEach(Pane.allCases, id: \.self) { item in
                 Button { pane = item } label: {
                     HStack(spacing: 9) {
-                        badge(item)
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(item == pane ? (item == .general ? .white : item.color) : .secondary)
+                            .frame(width: 22)
+                            .accessibilityHidden(true)
                         Text(item.rawValue).fontWeight(.medium)
                     }
                     .padding(.horizontal, 9)
@@ -89,6 +117,14 @@ struct SettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(SidebarStyle(selected: pane == item))
+                .background {
+                    if pane == item {
+                        GlassSelection(shape: RoundedRectangle(cornerRadius: 13), interactive: false)
+                            .matchedGeometryEffect(id: "selection", in: selection)
+                            .transition(.identity)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .accessibilityAddTraits(pane == item ? .isSelected : [])
             }
             Spacer()
@@ -104,6 +140,7 @@ struct SettingsView: View {
             }
             .padding(.leading, 4)
         }
+        .animation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.04), value: pane)
         .padding(.horizontal, 10).padding(.top, 51).padding(.bottom, 15)
     }
 
@@ -237,7 +274,8 @@ struct SettingsView: View {
                         controller.agentNamesDraft = AgentMatcher.defaultNames.joined(separator: ", ")
                         controller.commitAgentNames()
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(controller.watchesDefaultAgents ? .secondary : Mode.auto.tint)
                     .disabled(controller.watchesDefaultAgents)
                 }
                 .padding(.horizontal, 7)
@@ -312,32 +350,25 @@ private struct ThresholdSlider: View {
     }
 }
 
-private struct WindowMaterial: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
-}
-
 private struct SidebarStyle: ButtonStyle {
     let selected: Bool
     @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(.primary.opacity(configuration.isPressed ? 0.14 : selected ? 0.10 : hovered ? 0.05 : 0),
-                        in: RoundedRectangle(cornerRadius: 11))
+            .background(.white.opacity(configuration.isPressed ? 0.13 : hovered && !selected ? 0.065 : 0),
+                        in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             .onHover { hovered = $0 }
+            .onDisappear { hovered = false }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: hovered)
     }
 }
 
 private struct SettingsGroup<Content: View>: View {
     let title: String?
     let content: Content
+    @Environment(\.colorSchemeContrast) private var contrast
 
     init(_ title: String? = nil, @ViewBuilder content: () -> Content) {
         self.title = title
@@ -345,14 +376,17 @@ private struct SettingsGroup<Content: View>: View {
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
         VStack(alignment: .leading, spacing: 7) {
             if let title {
                 Text(title).fontWeight(.medium).foregroundStyle(.secondary)
                     .padding(.leading, 7).accessibilityAddTraits(.isHeader)
             }
             VStack(alignment: .leading, spacing: 0) { content }
-                .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 13))
-                .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(.primary.opacity(0.09)))
+                .background(.white.opacity(0.06), in: shape)
+                .overlay(shape.strokeBorder(.white.opacity(contrast == .increased ? 0.45 : 0.12),
+                                            lineWidth: contrast == .increased ? 1 : 0.5)
+                    .allowsHitTesting(false))
         }
     }
 }

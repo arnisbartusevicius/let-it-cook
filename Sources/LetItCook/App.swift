@@ -25,34 +25,55 @@ enum Main {
     }
 }
 
-@MainActor
-enum MenuBarIcon {
-    // Only reserve room for the symbol. AppKit supplies both outer margins.
-    static let width: CGFloat = 16
+enum MenuBarIcon: Equatable {
+    case system(String)
+    case flame(filled: Bool)
 
-    static func configure(_ button: NSStatusBarButton) {
+    // Only reserve room for the symbol. AppKit supplies both outer margins.
+    static let size = NSSize(width: 16, height: 18)
+
+    @MainActor static func configure(_ button: NSStatusBarButton) {
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
-        button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        button.toolTip = nil
     }
 
-    static func image(named symbol: String) -> NSImage? {
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        image?.isTemplate = true
+    @MainActor var image: NSImage? {
+        switch self {
+        case .flame(let filled): filled ? MenuFlame.filled : MenuFlame.outline
+        case .system(let name): Self.systemImage(named: name)
+        }
+    }
+
+    @MainActor private static func systemImage(named symbol: String) -> NSImage? {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        guard let glyph = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(configuration) else { return nil }
+
+        // Keep the menu anchor stable across symbols with different alignment rects.
+        let image = NSImage(size: size, flipped: false) { bounds in
+            let size = glyph.size
+            let scale = min(1, bounds.width / size.width, bounds.height / size.height)
+            let w = size.width * scale, h = size.height * scale
+            glyph.draw(in: CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h))
+            return true
+        }
+        image.isTemplate = true
         return image
     }
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let controller = Controller()
-    private let item = NSStatusBar.system.statusItem(withLength: MenuBarIcon.width)
-    private let popover = NSPopover()
-    private var settingsWindow: NSWindow?
+    private let item = NSStatusBar.system.statusItem(withLength: MenuBarIcon.size.width)
+    private var popover: MenuPopover?
+    private var settingsWindow: SettingsWindow?
     private var signalSources: [DispatchSourceSignal] = []
     private var terminating = false
     private var readyToQuit = false
     private var lastStatus: Status?
+    private var displayedSymbol: MenuBarIcon?
     private var pendingIcon: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -60,12 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let host = NSHostingController(rootView: MenuView(controller: controller) { [weak self] in self?.openSettings() })
         host.sizingOptions = []
         host.preferredContentSize = MenuView.size
-        popover.behavior = .transient
-        popover.contentViewController = host
-        popover.contentSize = MenuView.size
-        popover.delegate = self
         if let button = item.button { MenuBarIcon.configure(button) }
-        configureTracking()
+        popover = MenuPopover(item: item, content: host) { [weak self] in self?.controller.requestTick() }
         updateStatus()
 
         for sig in [SIGTERM, SIGINT, SIGHUP] {
@@ -111,7 +128,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 } else {
                     setSymbol(status.barIcon)
                 }
-                item.button?.toolTip = title + "\n" + status.detail
                 item.button?.setAccessibilityLabel(title)
                 item.button?.setAccessibilityHelp(status.detail)
                 lastStatus = status
@@ -121,8 +137,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
-    private func setSymbol(_ symbol: String) {
-        item.button?.image = MenuBarIcon.image(named: symbol)
+    private func setSymbol(_ symbol: MenuBarIcon) {
+        guard displayedSymbol != symbol, let image = symbol.image else { return }
+        item.button?.image = image
+        displayedSymbol = symbol
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -131,51 +149,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return false
     }
 
-    private func configureTracking() {
-        #if compiler(>=6.4)
-        if #available(macOS 27, *) {
-            item.expandedInterfaceDelegate = self
-            return
-        }
-        #endif
-        item.button?.target = self
-        item.button?.action = #selector(togglePopover)
-    }
-
-    @objc private func togglePopover() {
-        if popover.isShown { popover.performClose(nil) } else { showPopover() }
-    }
-
-    private func showPopover() {
-        guard let button = item.button else { return }
-        controller.requestTick()
-        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        #if compiler(>=6.4)
-        if #available(macOS 27, *) {
-            item.expandedInterfaceSession?.cancel()
-        }
-        #endif
+    func applicationDidResignActive(_ notification: Notification) {
+        popover?.close()
     }
 
     @objc private func openSettings() {
-        popover.performClose(nil)
+        popover?.close()
         // A Finder reopen can show a background window without making it key.
         controller.refreshSettings()
         if settingsWindow == nil {
-            let window = SettingsView.makeWindow(controller: controller)
-            window.title = "Let It Cook Settings"
-            window.isReleasedWhenClosed = false
+            let window = SettingsWindow(controller: controller)
             window.delegate = self
-            window.center()
             settingsWindow = window
         }
         NSApp.activate()
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        settingsWindow?.present()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -202,6 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func prepareToTerminate(replyToAppKit: Bool) {
         terminating = true
+        popover?.close(animated: false)
         controller.commitAgentNames()
         Task {
             readyToQuit = await controller.prepareForQuit()
@@ -214,17 +203,3 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 }
-
-#if compiler(>=6.4)
-@available(macOS 27, *)
-extension AppDelegate: @MainActor NSStatusItemExpandedInterfaceDelegate {
-    func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
-        showPopover()
-    }
-
-    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
-        popover.animates = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        popover.performClose(nil)
-    }
-}
-#endif

@@ -2,9 +2,7 @@ import SwiftUI
 
 struct SleepHeader: View {
     let controller: Controller
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lastStatus: Status?
-    private var fade: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
 
     var body: some View {
         let status = controller.status
@@ -24,35 +22,27 @@ struct SleepHeader: View {
     private func header(_ shown: Status) -> some View {
         HStack(spacing: 15) {
             MacBadge(style: shown.style)
+            // Checking, warning and lid-lock changes must not move the other lines.
             VStack(alignment: .leading, spacing: 2) {
-                ZStack(alignment: .leading) {
-                    HStack(spacing: 5) {
-                        if shown.style == .warning {
-                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        }
-                        Text(shown.title)
+                HStack(spacing: 5) {
+                    Text(shown.title)
+                    if shown.style == .warning {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
-                    .id(shown.title)
-                    .transition(reduceMotion ? .identity : .exchange)
                 }
                 .font(.system(size: 16, weight: .semibold))
                 .lineLimit(1).minimumScaleFactor(0.8)
-                ZStack(alignment: .leading) {
-                    Text(shown.detail)
-                        .id(shown.detail)
-                        .transition(reduceMotion ? .identity : .exchange)
-                }
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                if controller.battery != nil || lockNote != nil {
-                    deviceStatus.padding(.top, 2)
-                }
+                .frame(height: 19)
+                Text(shown.detail)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                    .frame(height: 15)
+                deviceStatus.frame(height: 13).padding(.top, 2)
             }
-            .animation(fade, value: shown)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .transaction { $0.animation = nil }
             .accessibilityElement(children: .combine)
-            Spacer(minLength: 0)
         }
     }
 
@@ -79,18 +69,14 @@ struct SleepHeader: View {
                 .accessibilityValue(battery.isCharging ? "Charging" : battery.onBattery ? "On battery" : "Connected to power")
                 .help(battery.onBattery ? "On battery" : "Connected to power")
             }
-            ZStack {
-                if let lockNote {
-                    HStack(spacing: 5) {
-                        Image(systemName: "lock.open").accessibilityHidden(true)
-                        Text(lockNote)
-                    }
-                    .font(.caption).fixedSize()
-                    .help("Let It Cook won’t lock your screen when the lid closes.")
-                    .transition(.opacity)
+            if let lockNote {
+                HStack(spacing: 5) {
+                    Image(systemName: "lock.open").accessibilityHidden(true)
+                    Text(lockNote)
                 }
+                .font(.caption).fixedSize()
+                .help("Let It Cook won’t lock your screen when the lid closes.")
             }
-            .animation(fade, value: lockNote)
         }
         .foregroundStyle(.secondary)
     }

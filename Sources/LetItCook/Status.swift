@@ -2,20 +2,20 @@ import Foundation
 import LetItCookCore
 
 struct Status: Equatable {
-    static let checkDelay = Duration.milliseconds(160)
+    static let checkDelay = Duration.milliseconds(800)
     enum Style: CaseIterable { case normal, awake, grace, monitoring, warning, checking }
     let style: Style
     let title: String
     let detail: String
 
-    var barIcon: String {
+    var barIcon: MenuBarIcon {
         switch style {
-        case .normal: "moon.zzz"
-        case .awake: "flame.fill"
-        case .grace: "timer"
-        case .monitoring: "flame"
-        case .warning: "exclamationmark.triangle"
-        case .checking: "clock"
+        case .normal: .system("moon.zzz")
+        case .awake: .flame(filled: true)
+        case .grace: .system("timer")
+        case .monitoring: .flame(filled: false)
+        case .warning: .system("exclamationmark.triangle")
+        case .checking: .system("clock")
         }
     }
 
@@ -74,22 +74,22 @@ extension Controller {
             let detail = switch mode {
             case .off: "Confirming normal sleep…"
             case .auto: "Checking for agent activity…"
-            case .on: "Confirming your Mac will stay awake…"
+            case .on: "Confirming sleep is disabled…"
             }
             return Status(style: .checking, title: "Checking sleep", detail: detail)
         }
         if externallyDisabled {
-            return Status(style: .warning, title: "Sleep disabled", detail: "Another process is blocking sleep.")
+            return Status(style: .warning, title: "Sleep disabled", detail: "Another process blocks sleep.")
         }
         guard let actual = sleepDisabled else {
-            return Status(style: .warning, title: "Sleep status unknown", detail: "Can’t read your Mac’s power settings.")
+            return Status(style: .warning, title: "Sleep status unknown", detail: "Can’t read power settings.")
         }
         if actual != decision.keepAwake {
             if powerError != nil {
                 return Status(style: .warning, title: actual ? "Sleep disabled" : "Sleep allowed",
-                              detail: "Couldn’t apply the selected mode.")
+                              detail: "Couldn’t apply this mode.")
             }
-            return Status(style: .checking, title: "Updating sleep", detail: "Confirming your Mac’s power settings…")
+            return Status(style: .checking, title: "Updating sleep", detail: "Confirming power settings…")
         }
         let warning: (String) -> Status = { Status(style: .warning, title: "Paused", detail: $0) }
         switch decision.reason {
@@ -104,16 +104,16 @@ extension Controller {
         case .agentsGrace(let until):
             return Status(style: .grace, title: "Work finished", detail: "Sleep resumes at \(Status.deadline(until)).")
         case .agentsIdle:
-            if AgentMatcher.parseList(agentNamesText).isEmpty { return warning("Choose at least one agent in Settings.") }
+            if AgentMatcher.parseList(agentNamesText).isEmpty { return warning("Select an agent in Settings.") }
             if detection.time != nil, detection.processCount == 0 {
-                return warning("Couldn’t scan processes. Sleep is allowed.")
+                return warning("Scan failed. Sleep is allowed.")
             }
-            if !passwordlessReady { return warning("Auto needs permission to manage sleep.") }
+            if !passwordlessReady { return warning("Allow sleep control for Auto.") }
             return Status(style: .monitoring, title: "Waiting for work", detail: "Sleep allowed until work starts.")
         case .lowBattery(let percent):
             return warning("Battery at \(percent)%. Plug in to resume.")
         case .thermal:
-            return warning("Sleep allowed while your Mac cools.")
+            return warning("Sleep allowed while cooling.")
         }
     }
 }

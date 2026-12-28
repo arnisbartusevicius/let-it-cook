@@ -69,7 +69,12 @@ private final class FakePower {
             self.scans += 1
             self.onScan?()
             await Task.yield()
-            return (monitor, Detection(activity: Activity.Summary(signals: self.signals), processCount: 1, time: Date() - self.sampleAge))
+            let agents = self.signals.keys.sorted().map {
+                AgentActivity(pid: $0, name: "codex", cpuFraction: nil, isBusy: true)
+            }
+            return (monitor, Detection(report: AgentReport(agents: agents, hasBaseline: true),
+                                       activity: Activity.Summary(signals: self.signals),
+                                       processCount: 1, time: Date() - self.sampleAge))
         }
         controller.start(automatic: false)
         await controller.waitForUpdates()
@@ -79,43 +84,146 @@ private final class FakePower {
 
 @MainActor
 @Suite struct ControllerTests {
-    @Test func existingDeadlinesHaveAnAccuratePickerLabel() {
-        typealias Choice = MenuView.DurationChoice
-        let deadline = Date() + 60
-        #expect(Choice(until: nil, duration: nil) == .indefinite)
-        #expect(Choice(until: deadline, duration: nil) == .custom)
-        #expect(Choice(until: deadline, duration: 60) == .custom)
-        #expect(Choice(until: deadline, duration: 900) == .timed(900))
+    @Test func manualTimerCanBeChangedOrRemovedWithoutSwitchingOff() async {
+        let system = FakePower()
+        await system.run { controller, _ in
+            controller.setMode(.on)
+            await controller.waitForUpdates()
+            #expect(controller.onUntil == nil)
+            for minutes in MenuView.timerMinutes {
+                controller.setMode(.on, for: TimeInterval(minutes * 60))
+                await controller.waitForUpdates()
+                #expect(controller.onUntil != nil)
+                #expect(controller.onDuration == TimeInterval(minutes * 60))
+            }
+            controller.setMode(.on)
+            await controller.waitForUpdates()
+            #expect(controller.mode == .on && controller.onDuration == nil && controller.onUntil == nil)
+            #expect(system.writes == [true])
+        }
+    }
+
+    @Test func autoKeepsThePreviousListUntilTheNewScanIsReady() async {
+        let system = FakePower()
+        await system.run { controller, _ in
+            for count in [1, 3, 2, 0] {
+                let previous = controller.menuAgents
+                controller.setMode(.on)
+                await controller.waitForUpdates()
+                system.signals = Dictionary(uniqueKeysWithValues: (0..<count).map { (Int32($0 + 10), .codexTurn) })
+                controller.setMode(.auto)
+                #expect(controller.menuAgents == previous)
+                #expect(controller.detection.activity.activeCount == 0)
+                #expect(controller.status.style == .checking)
+                system.onRead = { [weak controller] in
+                    #expect(controller?.menuAgents == previous)
+                    system.onRead = nil
+                }
+                await controller.waitForUpdates()
+                #expect(controller.menuAgents.reduce(0) { $0 + $1.count } == count)
+            }
+            #expect(controller.decision.reason == .agentsIdle)
+            #expect(!system.disabled)
+        }
+    }
+
+    @Test func thePreviousListCannotKeepTheMacAwakeOrSurviveAWatchListChange() async {
+        let system = FakePower()
+        await system.run { controller, _ in
+            system.signals = [10: .codexTurn]
+            controller.setMode(.auto)
+            await controller.waitForUpdates()
+            controller.setMode(.off)
+            await controller.waitForUpdates()
+            system.signals = [:]
+            controller.setMode(.auto)
+            #expect(controller.menuAgents.map(\.id) == ["codex"])
+            await controller.waitForUpdates()
+            #expect(controller.menuAgents.isEmpty)
+            #expect(system.writes == [true, false])
+            system.signals = [11: .codexTurn]
+            controller.requestTick()
+            await controller.waitForUpdates()
+            controller.setMode(.off)
+            await controller.waitForUpdates()
+            controller.agentNamesDraft = "claude"
+            controller.commitAgentNames()
+            #expect(controller.menuAgents.isEmpty)
+            await controller.waitForUpdates()
+        }
     }
 
     @Test func menuBarIconsKeepOneCompactSlot() throws {
         _ = NSApplication.shared
-        let rect = NSRect(x: 0, y: 0, width: MenuBarIcon.width, height: NSStatusBar.system.thickness)
+        let rect = NSRect(x: 0, y: 0, width: MenuBarIcon.size.width, height: NSStatusBar.system.thickness)
         let button = NSStatusBarButton(frame: rect)
+        button.toolTip = "Old status"
         MenuBarIcon.configure(button)
+        #expect(button.toolTip == nil)
         #expect(rect.width <= 16)
         #expect(button.imagePosition == .imageOnly)
         #expect(button.imageScaling == .scaleNone)
+        // A detached button keeps its assigned frame even if AppKit would
+        // resize the live status item and move an attached popover.
+        var anchorSize: NSSize?
         for style in Status.Style.allCases {
             let status = Status(style: style, title: "", detail: "")
-            let image = try #require(MenuBarIcon.image(named: status.barIcon))
+            let image = try #require(status.barIcon.image)
             #expect(image.isTemplate)
+            #expect(image.size == MenuBarIcon.size)
+            #expect(image.alignmentRect == NSRect(origin: .zero, size: image.size))
             button.image = image
-            #expect(button.bounds.width == rect.width)
+            if anchorSize == nil { anchorSize = button.fittingSize }
+            #expect(button.fittingSize == anchorSize, "Anchor changed for \(status.barIcon)")
         }
+    }
+
+    @Test(arguments: [1, 2])
+    func menuFlamesStayDistinctAtMenuBarScale(_ scale: Int) throws {
+        _ = NSApplication.shared
+        func ink(_ style: Status.Style) throws -> Int {
+            let image = try #require(Status(style: style, title: "", detail: "").barIcon.image)
+            let bitmap = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 16 * scale, pixelsHigh: 18 * scale,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            bitmap.size = image.size
+            let context = try #require(NSGraphicsContext(bitmapImageRep: bitmap))
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = context
+            let rect = NSRect(origin: .zero, size: image.size)
+            context.cgContext.clear(rect)
+            image.draw(in: rect)
+            var count = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    if (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) >= 0.5 { count += 1 }
+                }
+            }
+            return count
+        }
+        let outline = try ink(.monitoring)
+        let filled = try ink(.awake)
+        #expect(outline > 0)
+        #expect(filled > outline)
     }
 
     @Test func settingsPanesFitOneWindow() async {
         _ = NSApplication.shared
         await FakePower().run { controller, _ in
-            let window = SettingsView.makeWindow(controller: controller)
+            let window = SettingsWindow(controller: controller)
             #expect(window.styleMask.contains(.fullSizeContentView))
+            #expect(window.appearance?.name == .darkAqua)
             let size = window.frame.size
             for pane in SettingsView.Pane.allCases {
                 let host = NSHostingController(rootView: SettingsView(controller: controller, pane: pane))
-                let layout = host.sizeThatFits(in: size)
-                #expect(layout.width <= size.width, "Pane \(pane) size \(layout)")
-                #expect(layout.height <= size.height, "Pane \(pane) size \(layout)")
+                for proposed in [size, NSSize(width: size.width, height: 300)] {
+                    let layout = host.sizeThatFits(in: proposed)
+                    #expect(layout.width <= proposed.width, "Pane \(pane) size \(layout)")
+                    #expect(layout.height <= proposed.height, "Pane \(pane) size \(layout)")
+                }
             }
         }
     }
@@ -168,6 +276,28 @@ private final class FakePower {
             #expect(system.scans > scans)
             #expect(!system.disabled)
         }
+    }
+
+    @Test func panelFollowsTheIconOnASecondaryDisplay() {
+        let visible = NSRect(x: -1728, y: -168, width: 1728, height: 1100)
+        func frame(at x: CGFloat) -> NSRect {
+            let item = NSRect(x: x, y: visible.maxY, width: 32, height: 33)
+            return MenuPanel.placement(for: item, size: MenuView.size, visible: visible, scale: 2)
+        }
+        let centered = frame(at: -849.4)
+        #expect(centered.midX == -833.5)
+        #expect(centered.maxY == visible.maxY - 5)
+        #expect(centered.size == MenuView.size)
+        #expect(frame(at: visible.minX).minX == visible.minX + 6)
+        #expect(frame(at: visible.maxX - 32).maxX == visible.maxX - 6)
+    }
+
+    @Test func panelClearsTheMenuBarWhenItOverlaysFullScreenContent() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let item = NSRect(x: 800, y: 876, width: 32, height: 24)
+        let frame = MenuPanel.placement(for: item, size: MenuView.size, visible: screen, scale: 1)
+        #expect(frame.midX == item.midX)
+        #expect(frame.maxY == item.minY - 5)
     }
 
     @Test func popoverKeepsItsSizeDuringChecksAndRecovery() async {
@@ -226,7 +356,7 @@ private final class FakePower {
             controller.requestTick()
             await controller.waitForUpdates()
             #expect(controller.status.style == .grace)
-            #expect(controller.status.barIcon == "timer")
+            #expect(controller.status.barIcon == .system("timer"))
             controller.endGrace()
             await controller.waitForUpdates()
             #expect(controller.status.style == .monitoring)
